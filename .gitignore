@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.venv/
+.livecode_config.json
+.livecode_config.json.tmp
+.livecode_viewer.pid
+.livecode_launcher.pid

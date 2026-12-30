@@ -1,0 +1,107 @@
+# LiveCode specification
+
+LiveCode is a Windows 11 desktop viewer for streamed coding-tool activity. OpenCode's
+chat is not changed: the viewer is a separate, hidden-until-needed window.
+
+## Architecture
+
+```text
+coding app -> relay on 127.0.0.1:8081 -> model server on 127.0.0.1:8080
+```
+
+The model server streams tool-call arguments in small pieces (SSE, OpenAI format).
+The relay passes every byte through unchanged and, on the side, reads those pieces
+and sends events to the window. Python 3.13 and the standard library are required;
+`tkinter` provides the windows.
+
+## Launcher
+
+`launcher.py` provides setup and supervision without changing OpenCode, Claude, LM
+Studio, Gufo, or other applications' settings.
+
+- **Automatic** starts `viewer.py` when at least one selected supported app process is
+  detected, and stops it when no selected app remains.
+- **Manual** leaves lifecycle decisions to the Start/Stop buttons and CLI controls.
+- **Disabled** keeps the viewer stopped and rejects manual starts until the mode is
+  changed.
+- Supported process groups are OpenCode, Claude Code / Claude, and LM Studio.
+- Process detection uses Windows CIM data, with `tasklist` as a fallback. If process
+  information is unavailable, automatic mode does not stop or start the viewer.
+- Setup can select the Python executable, Windows Startup, and a Start Menu shortcut.
+- `launcher.py --hidden` runs the supervisor without a window. `--gui`, `--setup`,
+  `--start`, and `--stop` provide the other entry points.
+
+Process detection only controls the viewer lifecycle. It does not add support for an
+agent's API or tool-call format.
+
+## partial_json.py
+
+`extract_string(buf: str, key: str) -> str | None`
+
+`buf` is an INCOMPLETE JSON object, such as
+`{"filePath":"C:\\a.py","content":"def f():\n    re`.
+Return the decoded value of the top-level string field `key` as far as it has arrived,
+or None if the field's value has not started. Handle all JSON escapes, and do not fail
+or emit junk when `buf` ends in the middle of an escape (`\`, `\u12`) or between the
+two halves of a surrogate pair. A `"content":` inside another string value must not be
+mistaken for the field.
+
+## relay.py
+
+- `ThreadingHTTPServer` on 127.0.0.1:8081. Upstream is http://127.0.0.1:8080 by
+  default. Both can be changed with `LIVECODE_PORT` and `LIVECODE_UPSTREAM`.
+- Forward every method, path, header and body. Return the upstream status, headers and
+  body, including error statuses.
+- Forward streaming chunks as they arrive and flush. Never wait for the whole response;
+  bytes sent to the client are identical to the upstream bytes.
+- Do not use a read timeout shorter than 30 minutes.
+- If the client disconnects, close the upstream connection so the model stops.
+- For POST `/v1/chat/completions` with a streamed reply, parse a COPY of the SSE lines.
+  `choices[].delta.tool_calls[]` contains `index`, `id`, `function.name`, and a
+  `function.arguments` fragment. Collect fragments per index.
+- Coding tools are `write` (`filePath`, `content`), `edit` (`filePath`, `oldString`,
+  `newString`), and `apply_patch` (`patchText`). Other tools are ignored for diff
+  events, while their traffic is still proxied.
+- Send events through a `queue.Queue`: `start(call_key, tool)`,
+  `update(call_key, file_path, old_text, new_text)`, and `end(call_key)`. Call keys
+  must be unique across requests. Always send `end`, including after errors or
+  disconnects.
+- A parsing or window failure must never break or delay forwarding.
+
+## viewer.py
+
+- Entry point: starts the relay server in a background thread and runs Tkinter on the
+  main thread.
+- The window is hidden until a coding tool starts. It then appears on top in the lower
+  right without taking keyboard focus from the coding app.
+- Dark orange-accented theme, Consolas monospace text, aligned old/new panes, line
+  numbers, `+`/`-` gutters, red removed rows, green added rows, syntax highlighting,
+  synchronized scrolling, filename, and added/removed counts.
+- Text grows as it arrives and follows the newest line. The diff is rebuilt from the
+  current partial old/new text when an update arrives.
+- For `edit`, removed text is on the old pane and new text is on the new pane. Patches
+  are converted to old/new text for the same split view.
+- When a call ends, keep the window for 1.5 seconds, then hide it. A new coding call
+  reuses the window.
+- Closing the window with X only hides it; the relay keeps running.
+- If port 8081 is already in use, exit quietly so another copy can remain running.
+- Work with `pythonw.exe` (no console): never depend on stdout being available.
+
+## Tests
+
+`test_relay.py` and `test_launcher.py` use `unittest`. Relay tests start a fake
+upstream and check streamed bytes, events, errors, and partial JSON handling. Launcher
+tests use fake processes and do not start a viewer.
+
+Run:
+
+```bat
+py -3.13 -m unittest -v
+```
+
+## Repository rules
+
+- Work inside this folder; do not change other applications' settings.
+- Do not start `viewer.py` and leave it running during tests.
+- Keep `.livecode_config.json` and `.livecode_viewer.pid` out of Git.
+- Use the launcher rather than maintaining a second viewer restart loop.
