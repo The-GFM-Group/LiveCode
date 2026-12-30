@@ -1,6 +1,7 @@
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
+from pathlib import Path
 import difflib
 import math
 import os
@@ -10,6 +11,10 @@ import tkinter as tk
 
 import relay
 import reload
+
+BASE_DIR = Path(__file__).resolve().parent
+LOGO_PNG = BASE_DIR / "melior_logo.png"
+LOGO_ICO = BASE_DIR / "melior_logo.ico"
 
 BG = "#0b0d12"
 SURFACE = "#15171d"
@@ -50,8 +55,8 @@ WS_EX_NOACTIVATE = 0x08000000
 SW_MINIMIZE = 6
 SW_RESTORE = 9
 SWP_NOACTIVATE = 0x0010
-SWP_NOZORDER = 0x0004
 SWP_FRAMECHANGED = 0x0020
+HWND_NOTOPMOST = -2
 
 
 class MONITORINFO(ctypes.Structure):
@@ -391,7 +396,8 @@ class LiveCodeViewer:
         self.prompt_active = False
         self.closed = False
         self._syncing_scroll = False
-        self.file_text = tk.StringVar(value="Waiting for file...")
+        self.file_text = tk.StringVar(value="LiveCode")
+        self.title_text = tk.StringVar(value="LiveCode")
         self.added_text = tk.StringVar(value="+0")
         self.removed_text = tk.StringVar(value="-0")
         self.tool_text = tk.StringVar(value="IDLE")
@@ -411,6 +417,12 @@ class LiveCodeViewer:
         self._region_job = None
         self._region_size = None
         root.withdraw()
+        try:
+            self.logo_photo = tk.PhotoImage(file=str(LOGO_PNG))
+            self.logo_image = self.logo_photo.subsample(8, 8)
+        except tk.TclError:
+            self.logo_photo = None
+            self.logo_image = None
         self.window = self._make_window("LiveCode")
         self.windows = (self.window,)
         self.hwnds = []
@@ -424,10 +436,20 @@ class LiveCodeViewer:
         window = tk.Toplevel(self.root, takefocus=0)
         window.withdraw()
         window.title(title)
+        if self.logo_photo is not None:
+            try:
+                window.iconphoto(True, self.logo_photo)
+            except tk.TclError:
+                pass
+        try:
+            window.iconbitmap(str(LOGO_ICO))
+        except (OSError, tk.TclError):
+            pass
         window.configure(bg=BG)
         # The native frame is replaced by a Windows 11-style title bar below.
         window.overrideredirect(True)
-        window.attributes("-topmost", True)
+        # Normal z-order lets the app the user clicks come to the front.
+        window.attributes("-topmost", False)
         window.protocol("WM_DELETE_WINDOW", self.close)
         window.bind("<Alt-F4>", lambda event: self.close())
         window.bind("<Configure>", self._window_configured)
@@ -468,15 +490,19 @@ class LiveCodeViewer:
         title_bar.pack_propagate(False)
         self.title_bar = title_bar
         left = tk.Frame(title_bar, bg=SURFACE)
-        left.pack(side="left", fill="y")
-        icon = tk.Label(
-            left, bg=ACCENT_BG, fg=ACCENT, font=UI_BOLD,
-            text="◇", padx=8, pady=3)
-        icon.pack(side="left", padx=(10, 7), pady=6)
+        left.pack(side="left", fill="both", expand=True)
+        if self.logo_image is not None:
+            icon = tk.Label(
+                left, bg=ACCENT_BG, image=self.logo_image, padx=8, pady=2)
+        else:
+            icon = tk.Label(
+                left, bg=ACCENT_BG, fg=ACCENT, font=UI_BOLD,
+                text="◇", padx=8, pady=3)
+        icon.pack(side="left", padx=(10, 7), pady=2)
         title = tk.Label(
             left, bg=SURFACE, fg=FG, font=TITLE_FONT,
-            text="LiveCode", anchor="w")
-        title.pack(side="left", fill="y")
+            textvariable=self.title_text, anchor="w")
+        title.pack(side="left", fill="x")
 
         controls = tk.Frame(title_bar, bg=SURFACE, width=138, height=38)
         controls.pack(side="right", fill="y")
@@ -599,6 +625,13 @@ class LiveCodeViewer:
         finally:
             self._syncing_scroll = False
 
+    def _set_file(self, path):
+        """Keep the app title plain and show the basename in the header."""
+        name = file_name(path)
+        self.file_text.set(f"LiveCode - {name}" if name else "LiveCode")
+        self.title_text.set("LiveCode")
+        self.window.title("LiveCode")
+
     def _set_status(self, text, color=MUTED, dot=ACCENT):
         self.status_text.set(text)
         for status_label in self.status_labels:
@@ -639,7 +672,7 @@ class LiveCodeViewer:
     def _reset(self):
         self.old_pane.render([], "text")
         self.new_pane.render([], "text")
-        self.file_text.set("Waiting for file...")
+        self._set_file("")
         self.icon_text.set("•")
         self.added_text.set("+0")
         self.removed_text.set("-0")
@@ -753,15 +786,15 @@ class LiveCodeViewer:
             user32.SystemParametersInfoW(0x30, 0, ctypes.byref(area), 0)
         return area.left, area.top, area.right, area.bottom
 
-    def _set_bounds(self, x, y, width, height, topmost=False):
+    def _set_bounds(self, x, y, width, height):
         user32 = ctypes.windll.user32
         front = user32.GetForegroundWindow()
-        after = wintypes.HWND(-1) if topmost else None
+        # HWND_NOTOPMOST also clears any topmost state left by Tk or Windows.
+        # Do not use SWP_NOZORDER here: the insert-after value must take effect.
         flags = SWP_NOACTIVATE | SWP_FRAMECHANGED
-        if not topmost:
-            flags |= SWP_NOZORDER
         user32.SetWindowPos(
-            self.hwnd, after, x, y, width, height, flags)
+            self.hwnd, wintypes.HWND(HWND_NOTOPMOST),
+            x, y, width, height, flags)
         if front and front != self.hwnd:
             user32.SetForegroundWindow(front)
         self.window.update_idletasks()
@@ -806,8 +839,9 @@ class LiveCodeViewer:
         height = max(240, min(700, bottom - top - 40))
         x = max(left, right - width - 20)
         y = max(top, bottom - height - 20)
-        # SWP_NOACTIVATE preserves the coding app's keyboard focus.
-        self._set_bounds(x, y, width, height, topmost=True)
+        # SWP_NOACTIVATE preserves the coding app's keyboard focus, while
+        # HWND_NOTOPMOST lets another application take priority when clicked.
+        self._set_bounds(x, y, width, height)
         self.visible = True
 
     def minimize(self):
@@ -893,8 +927,7 @@ class LiveCodeViewer:
             }
         state = self.states[key]
         self.tool_text.set(tool.replace("_", " ").upper())
-        self.file_text.set(
-            file_name(state["path"]) if state["path"] else "Preparing...")
+        self._set_file(state["path"])
         self.icon_text.set(file_icon(state["path"]))
         self._update_token_label()
         self._set_status("STREAMING", ACCENT, ACCENT)
@@ -946,9 +979,7 @@ class LiveCodeViewer:
         added, removed = diff_counts(rows)
         self.added_text.set(f"+{added}")
         self.removed_text.set(f"-{removed}")
-        self.file_text.set(
-            file_name(path) if path else
-            ("Untitled" if rows else "Waiting for file..."))
+        self._set_file(path)
         self.icon_text.set(file_icon(path))
         for empty_label in self.empty_labels:
             if rows:

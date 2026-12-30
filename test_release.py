@@ -16,6 +16,8 @@ class ReleaseTests(unittest.TestCase):
             self.assertIn("LiveCode/viewer.py", names)
             self.assertIn("LiveCode/start-livecode.bat", names)
             self.assertIn("LiveCode/README.md", names)
+            self.assertIn("LiveCode/melior_logo.png", names)
+            self.assertIn("LiveCode/melior_logo.ico", names)
             self.assertFalse(any(".livecode_config" in item for item in names))
             self.assertFalse(any(item.endswith(".pid") for item in names))
 

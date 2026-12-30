@@ -81,11 +81,15 @@ mistaken for the field.
 - Entry point: starts the relay server in a background thread and runs Tkinter on the
   main thread. Development reload is opt-in with `LIVECODE_RELOAD=1`; normal launches
   never restart the viewer automatically.
-- The window opens when the app launches and appears on top in the lower right without
-  taking keyboard focus from the coding app. Its placement and maximize bounds use the
-  current monitor's work area, excluding the taskbar.
+- The window opens in the lower right without taking keyboard focus from the coding
+  app. It uses normal Windows z-order rather than always-on-top, so clicking another
+  application brings that application to the front. Placement and maximize bounds use
+  the current monitor's work area, excluding the taskbar.
 - A rounded Windows 11-style title bar provides drag, minimize, maximize/restore, and
-  close controls. The window has a taskbar button and can be restored by later activity.
+  close controls. The Melior Industries logo is used in the title bar and as the
+  Windows application icon. The window title is always `LiveCode`; the header shows
+  `LiveCode - <filename>` when a file is available. The window has a taskbar button
+  and can be restored by later activity.
 - Dark orange-accented theme, Consolas monospace text, aligned Original/Modified panes,
   line numbers, `+`/`-` gutters, red removed rows, green added rows, syntax highlighting,
   scrollbar-free synchronized wheel scrolling (Shift+wheel for horizontal movement),
