@@ -341,7 +341,7 @@ def set_startup_enabled(enabled, python):
     link = startup / "LiveCode Launcher.lnk"
     if enabled:
         startup.mkdir(parents=True, exist_ok=True)
-        create_shortcut(link, python, f'"{LAUNCHER_PATH}" --hidden', BASE_DIR)
+        create_shortcut(link, python, f'"{LAUNCHER_PATH}" --start', BASE_DIR)
     else:
         link.unlink(missing_ok=True)
 
@@ -356,7 +356,7 @@ def set_start_menu_enabled(enabled, python):
     link = programs / "LiveCode Launcher.lnk"
     if enabled:
         programs.mkdir(parents=True, exist_ok=True)
-        create_shortcut(link, python, f'"{LAUNCHER_PATH}" --gui', BASE_DIR)
+        create_shortcut(link, python, f'"{LAUNCHER_PATH}" --start', BASE_DIR)
     else:
         link.unlink(missing_ok=True)
 
@@ -762,12 +762,12 @@ class SetupDialog:
             )),
         ).pack(side="left", padx=(8, 0))
         tk.Checkbutton(
-            self.dialog, text="Start the hidden supervisor with Windows",
+            self.dialog, text="Open LiveCode when Windows starts",
             variable=self.startup, bg=SURFACE, fg=FG, selectcolor=SURFACE_RAISED,
             activebackground=SURFACE, activeforeground=FG, anchor="w",
         ).pack(fill="x", padx=20, pady=(14, 4))
         tk.Checkbutton(
-            self.dialog, text="Create a Start Menu launcher shortcut",
+            self.dialog, text="Create a Start Menu app shortcut",
             variable=self.start_menu, bg=SURFACE, fg=FG, selectcolor=SURFACE_RAISED,
             activebackground=SURFACE, activeforeground=FG, anchor="w",
         ).pack(fill="x", padx=20)

@@ -1,7 +1,8 @@
 # LiveCode specification
 
-LiveCode is a Windows 11 desktop viewer for streamed coding-tool activity. OpenCode's
-chat is not changed: the viewer is a separate, hidden-until-needed window.
+LiveCode is a Windows 11 desktop app for streamed coding-tool activity. OpenCode's
+chat is not changed: the viewer is a separate persistent window that opens when
+launched and remains open between prompts.
 
 ## Architecture
 
@@ -28,8 +29,11 @@ Studio, Gufo, or other applications' settings.
 - Process detection uses Windows CIM data, with `tasklist` as a fallback. If process
   information is unavailable, automatic mode does not stop or start the viewer.
 - Setup can select the Python executable, Windows Startup, and a Start Menu shortcut.
+  Those shortcuts use `--start` to open the persistent app directly; `--hidden` remains
+  available for app-based supervision.
 - `launcher.py --hidden` runs the supervisor without a window. `--gui`, `--setup`,
-  `--start`, and `--stop` provide the other entry points.
+  `--start`, and `--stop` provide the other entry points. `start-livecode.bat` and
+  `start-livecode.vbs` are easy double-click launchers.
 
 Process detection only controls the viewer lifecycle. It does not add support for an
 agent's API or tool-call format.
@@ -62,28 +66,39 @@ mistaken for the field.
 - Coding tools are `write` (`filePath`, `content`), `edit` (`filePath`, `oldString`,
   `newString`), and `apply_patch` (`patchText`). Other tools are ignored for diff
   events, while their traffic is still proxied.
-- Send events through a `queue.Queue`: `start(call_key, tool)`,
+- Send events through a `queue.Queue`: `prompt_start(request_id)`,
+  `prompt_end(request_id)`, `start(call_key, tool)`,
   `update(call_key, file_path, old_text, new_text)`, and `end(call_key)`. Call keys
-  must be unique across requests. Always send `end`, including after errors or
-  disconnects.
+  must be unique across requests. A chat completion request is one prompt/session;
+  always send `prompt_end` and tool `end` events, including after errors or disconnects.
+- While a response streams, send `token_estimate(request_id, count)` using a small
+  dependency-free estimate. Send `tokens(request_id, count)` when the API provides
+  exact usage; exact usage replaces the estimate. Request bytes remain unchanged.
 - A parsing or window failure must never break or delay forwarding.
 
 ## viewer.py
 
 - Entry point: starts the relay server in a background thread and runs Tkinter on the
-  main thread.
-- The window is hidden until a coding tool starts. It then appears on top in the lower
-  right without taking keyboard focus from the coding app.
-- Dark orange-accented theme, Consolas monospace text, aligned old/new panes, line
-  numbers, `+`/`-` gutters, red removed rows, green added rows, syntax highlighting,
-  synchronized scrolling, filename, and added/removed counts.
+  main thread. Development reload is opt-in with `LIVECODE_RELOAD=1`; normal launches
+  never restart the viewer automatically.
+- The window opens when the app launches and appears on top in the lower right without
+  taking keyboard focus from the coding app. Its placement and maximize bounds use the
+  current monitor's work area, excluding the taskbar.
+- A rounded Windows 11-style title bar provides drag, minimize, maximize/restore, and
+  close controls. The window has a taskbar button and can be restored by later activity.
+- Dark orange-accented theme, Consolas monospace text, aligned Original/Modified panes,
+  line numbers, `+`/`-` gutters, red removed rows, green added rows, syntax highlighting,
+  scrollbar-free synchronized wheel scrolling (Shift+wheel for horizontal movement),
+  filename, added/removed counts, token count, and the footer
+  `© 2027 Melior Industries`. Estimated tokens are prefixed with `~` until exact usage.
 - Text grows as it arrives and follows the newest line. The diff is rebuilt from the
   current partial old/new text when an update arrives.
 - For `edit`, removed text is on the old pane and new text is on the new pane. Patches
-  are converted to old/new text for the same split view.
-- When a call ends, keep the window for 1.5 seconds, then hide it. A new coding call
-  reuses the window.
-- Closing the window with X only hides it; the relay keeps running.
+  are converted to old/new text for the same aligned view.
+- A prompt/session lasts from `prompt_start` until the next `prompt_start`. Tool-call
+  completion does not hide or clear the window; `prompt_end` only marks it complete.
+  The completed diff remains visible until the next prompt begins.
+- Closing the window with X exits the app and shuts down its relay cleanly.
 - If port 8081 is already in use, exit quietly so another copy can remain running.
 - Work with `pythonw.exe` (no console): never depend on stdout being available.
 

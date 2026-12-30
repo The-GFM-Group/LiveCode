@@ -19,6 +19,69 @@ CODING_TOOLS = {"write", "edit", "apply_patch"}
 def is_coding_tool(name):
     # "execute" is OpenCode's script tool; Blender's code tools also take "code"
     return name in CODING_TOOLS or name == "execute" or name.endswith(("execute_blender_code", "execute_blender_code_for_cli"))
+
+
+def usage_token_count(payload):
+    """Return the request's total token count when the API provides it."""
+    if not isinstance(payload, dict) or not isinstance(payload.get("usage"), dict):
+        return None
+    usage = payload["usage"]
+    total = usage.get("total_tokens")
+    if isinstance(total, int) and not isinstance(total, bool) and total >= 0:
+        return total
+    prompt = usage.get("prompt_tokens")
+    completion = usage.get("completion_tokens")
+    values = (prompt, completion)
+    if all(isinstance(value, int) and not isinstance(value, bool) and value >= 0
+           for value in values):
+        return prompt + completion
+    return None
+
+
+def estimate_tokens(text):
+    """Return a small, dependency-free estimate for live streaming display.
+
+    Providers do not all expose usage until the final SSE event.  Counting from
+    the cumulative text gives the window a useful count while it is streaming;
+    the UI marks these values with ``~`` until exact usage arrives.
+    """
+    if not isinstance(text, str) or not text:
+        return 0
+    return max(1, (len(text) + 3) // 4)
+
+
+def prompt_text_from_request(body):
+    """Extract chat message text for an estimate without changing the body."""
+    if not body:
+        return ""
+    if isinstance(body, bytes):
+        text = body.decode("utf-8", errors="replace")
+    elif isinstance(body, str):
+        text = body
+    else:
+        return ""
+    try:
+        payload = json.loads(text)
+    except (TypeError, ValueError):
+        return text
+    if not isinstance(payload, dict) or not isinstance(payload.get("messages"), list):
+        return ""
+    parts = []
+    for message in payload["messages"]:
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            parts.append(content)
+        elif isinstance(content, list):
+            for item in content:
+                if isinstance(item, str):
+                    parts.append(item)
+                elif isinstance(item, dict) and isinstance(item.get("text"), str):
+                    parts.append(item["text"])
+    return "\n".join(parts)
+
+
 DEFAULT_UPSTREAM = "http://127.0.0.1:8080"
 # the hidden Gufo launcher; it keeps a single copy of itself running
 GUFO_START = os.environ.get("LIVECODE_GUFO_START",
@@ -60,15 +123,32 @@ EVENT_QUEUE = event_queue
 
 
 class SSEParser:
-    def __init__(self, events, request_id):
+    def __init__(self, events, request_id, prompt_text=""):
         self.events = events
         self.request_id = request_id
         self.calls = {}
         self.data = []
         self.chunks = queue.Queue()
         self.lock = threading.Lock()
+        self.finished = False
+        self.completion_parts = []
+        self.prompt_tokens = estimate_tokens(prompt_text)
+        self.exact_tokens = None
         self.thread = threading.Thread(target=self._run, daemon=True)
+        # A chat completion request is one prompt/session for the viewer.
+        self.events.put(("prompt_start", request_id))
+        if self.prompt_tokens:
+            self.events.put((
+                "token_estimate", request_id, self.prompt_tokens))
         self.thread.start()
+
+    def set_prompt_text(self, text):
+        """Add a prompt estimate without delaying the session lifecycle."""
+        self.prompt_tokens = estimate_tokens(text)
+        if (self.prompt_tokens and not self.completion_parts
+                and self.exact_tokens is None and not self.finished):
+            self.events.put((
+                "token_estimate", self.request_id, self.prompt_tokens))
 
     def feed(self, data):
         if data:
@@ -121,17 +201,37 @@ class SSEParser:
             payload = json.loads(raw.decode("utf-8"))
         except (ValueError, UnicodeError):
             return
-        if not isinstance(payload, dict) or not isinstance(payload.get("choices"), list):
+        if not isinstance(payload, dict):
             return
+        total_tokens = usage_token_count(payload)
+        if total_tokens is not None:
+            # Exact usage replaces the live estimate, including when it arrives
+            # in a final chunk with no choices.
+            self.exact_tokens = total_tokens
+            self.events.put(("tokens", self.request_id, total_tokens))
+        if not isinstance(payload.get("choices"), list):
+            return
+        before = len(self.completion_parts)
         for choice in payload["choices"]:
             if not isinstance(choice, dict):
                 continue
             delta = choice.get("delta") or {}
-            if not isinstance(delta, dict) or not isinstance(delta.get("tool_calls"), list):
+            if not isinstance(delta, dict):
                 continue
-            for call in delta["tool_calls"]:
+            content = delta.get("content")
+            if isinstance(content, str) and content:
+                self.completion_parts.append(content)
+            calls = delta.get("tool_calls")
+            if not isinstance(calls, list):
+                continue
+            for call in calls:
                 if isinstance(call, dict):
                     self._call(call)
+        if len(self.completion_parts) != before and self.exact_tokens is None:
+            completion = estimate_tokens("".join(self.completion_parts))
+            self.events.put((
+                "token_estimate", self.request_id,
+                self.prompt_tokens + completion))
 
     def _call(self, call):
         index = call.get("index", 0)
@@ -148,6 +248,10 @@ class SSEParser:
             return
         name = function.get("name")
         arguments = function.get("arguments")
+        if isinstance(name, str) and name:
+            self.completion_parts.append(name)
+        if isinstance(arguments, str) and arguments:
+            self.completion_parts.append(arguments)
         if isinstance(name, str):
             current = state["name"]
             if not current:
@@ -193,10 +297,15 @@ class SSEParser:
 
     def finish(self):
         with self.lock:
+            if self.finished:
+                return
+            self.finished = True
             for state in self.calls.values():
                 if state["started"] and not state["ended"]:
                     state["ended"] = True
                     self.events.put(("end", state["key"]))
+            # Keep the completed diff available until the next prompt starts.
+            self.events.put(("prompt_end", self.request_id))
 
 
 class RelayHandler(BaseHTTPRequestHandler):
@@ -288,14 +397,35 @@ class RelayHandler(BaseHTTPRequestHandler):
                 return
 
     def _proxy(self):
+        with self.server.active_lock:
+            self.server.active += 1
+        try:
+            self._forward()
+        finally:
+            with self.server.active_lock:
+                self.server.active -= 1
+
+    def _forward(self):
         connection = None
         response = None
         parser = None
         stop_watch = None
         watcher = None
         response_started = False
+        is_chat = (
+            self.command == "POST"
+            and urlsplit(self.path).path == "/v1/chat/completions"
+        )
         try:
+            if is_chat:
+                # Start the session before reading the body or contacting the
+                # upstream so every exit path has a matching prompt_end event.
+                parser = SSEParser(self.server.event_queue, uuid.uuid4().hex)
             body = self._request_body()
+            if parser is not None:
+                # Inspect a copy for the estimate; the original bytes are still
+                # forwarded to the upstream unchanged below.
+                parser.set_prompt_text(prompt_text_from_request(body))
             if (self.server.starter is not None and self.command == "POST"
                     and urlsplit(self.path).path.startswith("/v1/")):
                 ensure_upstream(self.server.upstream, self.server.starter)
@@ -314,8 +444,6 @@ class RelayHandler(BaseHTTPRequestHandler):
             watcher = threading.Thread(target=self._watch_disconnect, args=(connection, stop_watch), daemon=True)
             watcher.start()
             response = connection.getresponse()
-            if self.command == "POST" and urlsplit(self.path).path == "/v1/chat/completions":
-                parser = SSEParser(self.server.event_queue, uuid.uuid4().hex)
             self._send_response(response)
             response_started = True
             read = getattr(response, "read1", response.read)
@@ -375,6 +503,8 @@ class RelayServer(ThreadingHTTPServer):
         self.starter = starter
         self.upstream = upstream
         self.event_queue = events
+        self.active = 0  # requests being handled right now
+        self.active_lock = threading.Lock()
         super().__init__(address, RelayHandler)
 
 

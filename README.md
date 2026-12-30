@@ -1,8 +1,9 @@
 # LiveCode
 
-LiveCode is a small Windows 11 viewer for streamed coding-tool activity. It shows an
-orange, Cline-style old/new split diff, stays out of the way of the coding app, and
-hides itself after a call finishes.
+LiveCode is a small Windows 11 desktop app for streamed coding-tool activity. It shows
+an orange, Cline-style old/new diff without taking keyboard focus from the coding app.
+The app opens when launched and stays open after a prompt; a new prompt starts a new
+diff session. Closing the window exits the app normally.
 
 ## Requirements
 
@@ -14,14 +15,14 @@ The application uses only the Python standard library.
 
 ## First run and setup
 
-From this folder, run:
+Double-click **start-livecode.bat** in this folder to open LiveCode. You can also run:
 
 ```bat
-py -3.13 launcher.py --gui
+py -3.13 launcher.py --start
 ```
 
-On the first run, the setup window opens automatically. You can also open it later
-with **Setup...** or:
+To open the control/setup window, run `py -3.13 launcher.py --gui`. On the first run,
+the setup window opens automatically. You can also open it later with **Setup...** or:
 
 ```bat
 py -3.13 launcher.py --setup
@@ -29,12 +30,13 @@ py -3.13 launcher.py --setup
 
 Setup lets you choose:
 
-- **Automatic**: start the viewer when a selected app is running and stop it when
-  none of the selected apps remain.
+- **Automatic**: start the viewer when a selected app is running and stop the process
+  when none of the selected apps remain.
 - **Manual**: use the **Start viewer** and **Stop viewer** buttons yourself.
-- **Disabled**: keep the viewer off.
+- **Disabled**: keep the viewer off, including Startup and Start Menu launches.
 - Which of **OpenCode**, **Claude Code / Claude**, and **LM Studio** to watch.
-- The Python executable to use, Windows Startup behavior, and a Start Menu shortcut.
+- The Python executable to use. **Open LiveCode when Windows starts** and the Start
+  Menu app shortcut launch the persistent viewer directly through the launcher.
 
 Automatic detection watches process names and explicit app commands. It does not
 change any of those applications' settings. If Windows cannot provide process
@@ -44,15 +46,22 @@ making a potentially unsafe automatic change.
 ## Command-line controls
 
 ```bat
+start-livecode.bat               # double-click to open the app
 py -3.13 launcher.py --gui       # open the control window
-py -3.13 launcher.py --hidden    # run the supervisor without a window
-py -3.13 launcher.py --start     # manual start
-py -3.13 launcher.py --stop      # manual stop
+py -3.13 launcher.py --hidden    # run the app-based supervisor without a window
+py -3.13 launcher.py --start     # open the viewer (also used by shortcuts)
+py -3.13 launcher.py --stop      # stop the viewer
 py -3.13 launcher.py --setup     # setup only
 ```
 
 The viewer listens on `127.0.0.1:8081` by default. `LIVECODE_PORT` and
 `LIVECODE_UPSTREAM` can override the relay settings; see `SPEC.md`.
+
+The window uses a Windows 11 title bar with minimize, maximize/restore, and close
+buttons. Drag its title bar to move it; double-click the title bar to maximize or
+restore it. Mouse-wheel scrolling stays synchronized between Original and Modified,
+and Shift+wheel scrolls long lines horizontally. The initial token count is an
+estimate prefixed with `~`; it changes to the exact API usage count when available.
 
 ## Agent compatibility
 
@@ -68,13 +77,15 @@ or integration approach. The viewer will not invent diffs for unsupported traffi
 ## Files
 
 - `launcher.py` — setup, process supervision, and manual controls.
-- `viewer.py` — hidden Tkinter window and split-diff renderer.
-- `relay.py` — streaming proxy and tool-call event parser.
+- `viewer.py` — persistent Tkinter window and aligned diff renderer.
+- `relay.py` — streaming proxy, prompt lifecycle, and tool-call event parser.
 - `partial_json.py` — incomplete JSON string extraction.
-- `test_launcher.py`, `test_relay.py` — standard-library unit tests.
-- `start-livecode.vbs` — optional hidden-launcher shortcut.
+- `reload.py` — optional development reload helper; enable it with `LIVECODE_RELOAD=1`.
+- `test_launcher.py`, `test_relay.py`, `test_reload.py` — standard-library unit tests.
+- `start-livecode.bat` / `start-livecode.vbs` — easy app launchers.
+- `release.py` and `.github/workflows/release.yml` — tagged GitHub releases.
 
-Local settings and PID files are intentionally excluded from Git.
+Local settings, PID files, reload logs, and `dist/` are intentionally excluded from Git.
 
 ## Tests
 
@@ -84,7 +95,7 @@ py -3.13 -m unittest -v
 
 The tests use fake processes for launcher supervision and do not start a viewer.
 
-## GitHub and updates
+## GitHub, updates, and releases
 
 To publish this folder to a new GitHub repository, create an empty repository on
 GitHub and run:
@@ -103,3 +114,21 @@ git pull --ff-only
 If you have local changes, commit or stash them before pulling. Do not commit
 `.livecode_config.json` or `.livecode_viewer.pid`; they contain machine-specific
 setup and process information.
+
+### Create a release
+
+The included workflow builds a clean ZIP and creates a GitHub release whenever a
+`v*` tag is pushed. From the repository folder, run:
+
+```bat
+git add .
+git commit -m "Update LiveCode"
+git push origin main
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+Replace `v1.0.0` with the next version. GitHub Actions will package the app as
+`dist/LiveCode.zip` and attach it to the release. You can also build the ZIP locally
+with `py -3.13 release.py`; use `gh release create v1.0.0 dist/LiveCode.zip` after
+`gh auth login` if you prefer to create the release manually.

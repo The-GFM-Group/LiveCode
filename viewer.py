@@ -2,12 +2,14 @@ import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
 import difflib
+import math
 import os
 import queue
 import threading
 import tkinter as tk
 
 import relay
+import reload
 
 BG = "#0b0d12"
 SURFACE = "#15171d"
@@ -32,6 +34,34 @@ FONT = ("Consolas", 11)
 UI_FONT = ("Segoe UI", 10)
 UI_BOLD = ("Segoe UI Semibold", 10)
 TITLE_FONT = ("Segoe UI Semibold", 12)
+WINDOW_BUTTON_FONT = ("Segoe UI", 10)
+HOVER = "#2b2f3a"
+CLOSE_HOVER = "#c42b1c"
+
+# Win32 values used by the small Windows 11 window wrapper below.
+GWL_STYLE = -16
+GWL_EXSTYLE = -20
+WS_SYSMENU = 0x00080000
+WS_MINIMIZEBOX = 0x00020000
+WS_MAXIMIZEBOX = 0x00010000
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_APPWINDOW = 0x00040000
+WS_EX_NOACTIVATE = 0x08000000
+SW_MINIMIZE = 6
+SW_RESTORE = 9
+SWP_NOACTIVATE = 0x0010
+SWP_NOZORDER = 0x0004
+SWP_FRAMECHANGED = 0x0020
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
 
 KEYWORDS = {
     "and", "as", "assert", "async", "await", "break", "case", "catch",
@@ -94,7 +124,7 @@ def diff_counts(rows):
 
 
 def patch_to_texts(patch):
-    """Turn a unified patch into old/new text for the split diff panes."""
+    """Turn a unified patch into old/new text for the diff panes."""
     old_lines = []
     new_lines = []
     saw_diff = False
@@ -151,33 +181,74 @@ def language_for_path(path):
     }.get(extension, "text")
 
 
+def rounded_rectangle(canvas, x1, y1, x2, y2, radius, **options):
+    """Draw a rounded rectangle without requiring a third-party GUI toolkit."""
+    radius = max(0, min(radius, (x2 - x1) / 2, (y2 - y1) / 2))
+    points = []
+    corners = (
+        (x2 - radius, y1 + radius, -90),
+        (x2 - radius, y2 - radius, 0),
+        (x1 + radius, y2 - radius, 90),
+        (x1 + radius, y1 + radius, 180),
+    )
+    for cx, cy, start in corners:
+        for step in range(9):
+            angle = (start + step * 90 / 8) * 3.141592653589793 / 180
+            points.extend((cx + radius * math.cos(angle),
+                           cy + radius * math.sin(angle)))
+    return canvas.create_polygon(points, **options)
+
+
 class DiffPane:
-    def __init__(self, parent, side):
+    def __init__(self, parent, side, on_scroll=None):
         self.side = side
-        self.frame = tk.Frame(
-            parent, bg=SURFACE_RAISED, highlightthickness=1,
-            highlightbackground=BORDER, highlightcolor=BORDER)
-        self.frame.rowconfigure(0, weight=1)
-        self.frame.columnconfigure(1, weight=1)
+        self.on_scroll = on_scroll
+        self.frame = tk.Frame(parent, bg=BG)
+        self.frame.rowconfigure(0, minsize=34)
+        self.frame.rowconfigure(1, weight=1)
+        self.frame.columnconfigure(0, weight=1)
+        self.canvas = tk.Canvas(
+            self.frame, bg=BG, highlightthickness=0, bd=0)
+        self.canvas.grid(row=0, column=0, rowspan=2, sticky="nsew")
+        self.canvas.bind("<Configure>", self._draw_background)
+        self.content = tk.Frame(self.frame, bg=SURFACE_RAISED)
+        self.content.grid(
+            row=1, column=0, sticky="nsew", padx=6, pady=(0, 6))
+        self.content.rowconfigure(0, weight=1)
+        self.content.columnconfigure(1, weight=1)
         self.gutter = tk.Text(
-            self.frame, width=7, bg=SURFACE_RAISED, fg=GUTTER_FG,
+            self.content, width=7, bg=SURFACE_RAISED, fg=GUTTER_FG,
             font=FONT, wrap="none", state="disabled", takefocus=0,
             highlightthickness=0, bd=0, padx=8, pady=8)
         self.gutter.grid(row=0, column=0, sticky="nsew")
         self.code = tk.Text(
-            self.frame, bg=SURFACE_RAISED, fg=FG, font=FONT, wrap="none",
+            self.content, bg=SURFACE_RAISED, fg=FG, font=FONT, wrap="none",
             state="disabled", takefocus=0, highlightthickness=0, bd=0,
             padx=6, pady=8, insertbackground=FG,
             selectbackground=ACCENT_BG, selectforeground=FG)
         self.code.grid(row=0, column=1, sticky="nsew")
-        self.hscrollbar = tk.Scrollbar(
-            self.frame, orient="horizontal", command=self.code.xview,
-            bg=SURFACE_RAISED, troughcolor=SURFACE_RAISED,
-            activebackground=BORDER, width=12, bd=0,
-            highlightthickness=0, relief="flat")
-        self.hscrollbar.grid(row=1, column=1, sticky="ew")
-        self.code.configure(xscrollcommand=self.hscrollbar.set)
+        for widget in (self.code, self.gutter):
+            widget.bind("<MouseWheel>", self._mousewheel)
+            widget.bind("<Button-4>", self._mousewheel)
+            widget.bind("<Button-5>", self._mousewheel)
         self._configure_tags()
+
+    def _draw_background(self, event):
+        if event.width < 2 or event.height < 2:
+            return
+        self.canvas.delete("rounded_background")
+        rounded_rectangle(
+            self.canvas, 1, 1, event.width - 1, event.height - 1, 14,
+            tags=("rounded_background",), fill=SURFACE_RAISED,
+            outline=BORDER, width=1)
+        self.canvas.create_text(
+            14, 17, anchor="w", text="Original" if self.side == "old" else "Modified",
+            fill=MUTED, font=UI_BOLD, tags=("rounded_background",))
+
+    def _mousewheel(self, event):
+        if self.on_scroll is not None:
+            self.on_scroll(self, event)
+        return "break"
 
     def _configure_tags(self):
         for widget in (self.code, self.gutter):
@@ -316,62 +387,59 @@ class LiveCodeViewer:
         self.queue = server.event_queue
         self.states = {}
         self.current = None
-        self.hide_job = None
-        self.user_hidden = False
+        self.session_request = None
+        self.prompt_active = False
+        self.closed = False
         self._syncing_scroll = False
+        self.file_text = tk.StringVar(value="Waiting for file...")
+        self.added_text = tk.StringVar(value="+0")
+        self.removed_text = tk.StringVar(value="-0")
+        self.tool_text = tk.StringVar(value="IDLE")
+        self.status_text = tk.StringVar(value="READY")
+        self.token_text = tk.StringVar(value="Tokens: —")
+        self.tokens = {}
+        self.token_estimates = {}
+        self.exact_tokens = set()
+        self.icon_text = tk.StringVar(value="•")
+        self.status_dots = []
+        self.status_labels = []
+        self.empty_labels = []
+        self.empty_bodies = []
+        self.maximized = False
+        self.restore_geometry = None
+        self.drag_offset = None
+        self._region_job = None
+        self._region_size = None
         root.withdraw()
-        self.window = tk.Toplevel(root, takefocus=0)
-        self.window.withdraw()
-        self.window.title("LiveCode")
-        self.window.configure(bg=BG)
-        self.window.attributes("-topmost", True)
-        try:
-            self.window.attributes("-toolwindow", True)
-        except tk.TclError:
-            pass
-        self.window.protocol("WM_DELETE_WINDOW", self.hide)
+        self.window = self._make_window("LiveCode")
+        self.windows = (self.window,)
+        self.hwnds = []
         self._build_ui()
         self._reset()
         self.visible = False
         self._prepare()
         self.root.after(50, self._poll)
 
+    def _make_window(self, title):
+        window = tk.Toplevel(self.root, takefocus=0)
+        window.withdraw()
+        window.title(title)
+        window.configure(bg=BG)
+        # The native frame is replaced by a Windows 11-style title bar below.
+        window.overrideredirect(True)
+        window.attributes("-topmost", True)
+        window.protocol("WM_DELETE_WINDOW", self.close)
+        window.bind("<Alt-F4>", lambda event: self.close())
+        window.bind("<Configure>", self._window_configured)
+        return window
+
     def _build_ui(self):
-        header = tk.Frame(self.window, bg=SURFACE)
-        header.pack(fill="x")
-        tk.Frame(header, bg=ACCENT, width=3).pack(side="left", fill="y")
-        self.icon_label = tk.Label(
-            header, bg=ACCENT_BG, fg=ACCENT, font=UI_BOLD,
-            padx=8, pady=4, text="•")
-        self.icon_label.pack(side="left", padx=(12, 8), pady=10)
-
-        right = tk.Frame(header, bg=SURFACE)
-        right.pack(side="right", padx=(12, 14), pady=10)
-        self.status_dot = tk.Label(
-            right, text="●", bg=SURFACE, fg=ACCENT, font=("Segoe UI", 9))
-        self.status_dot.pack(side="left")
-        self.status_label = tk.Label(
-            right, bg=SURFACE, fg=MUTED, font=UI_FONT, text="READY", padx=8)
-        self.status_label.pack(side="left")
-        self.tool_label = tk.Label(
-            right, bg=ACCENT_BG, fg=ACCENT,
-            font=("Segoe UI Semibold", 8), padx=8, pady=3, text="IDLE")
-        self.tool_label.pack(side="left", padx=(8, 0))
-
-        file_box = tk.Frame(header, bg=SURFACE)
-        file_box.pack(side="left", fill="x", expand=True, padx=(0, 12))
-        self.file_label = tk.Label(
-            file_box, bg=SURFACE, fg=FG, font=UI_BOLD, anchor="w",
-            text="Waiting for file...")
-        self.file_label.pack(side="left")
-        self.added_label = tk.Label(
-            file_box, bg=SURFACE, fg=GREEN, font=UI_BOLD, text="+0")
-        self.added_label.pack(side="left", padx=(14, 0))
-        self.removed_label = tk.Label(
-            file_box, bg=SURFACE, fg=RED, font=UI_BOLD, text="-0")
-        self.removed_label.pack(side="left", padx=(8, 0))
-        tk.Frame(self.window, bg=BORDER, height=1).pack(fill="x")
-
+        self._build_title_bar(self.window)
+        self._build_header(self.window)
+        self.footer_label = tk.Label(
+            self.window, bg=BG, fg=MUTED, font=UI_FONT, anchor="e",
+            text="© 2027 Melior Industries", takefocus=0)
+        self.footer_label.pack(side="bottom", fill="x", padx=12, pady=(0, 8))
         body = tk.Frame(self.window, bg=BG)
         body.pack(fill="both", expand=True, padx=10, pady=10)
         body.rowconfigure(0, weight=1)
@@ -382,45 +450,141 @@ class LiveCodeViewer:
         panel.columnconfigure(0, weight=1)
         panel.columnconfigure(1, weight=1)
 
-        self.old_pane = DiffPane(panel, "old")
-        self.new_pane = DiffPane(panel, "new")
-        self.old_pane.frame.grid(row=0, column=0, sticky="nsew", padx=(0, 1))
-        self.new_pane.frame.grid(row=0, column=1, sticky="nsew", padx=(1, 0))
-        self.scrollbar = tk.Scrollbar(
-            panel, orient="vertical", command=self._scroll_all,
-            bg=SURFACE_RAISED, troughcolor=BG, activebackground=BORDER,
-            width=12, bd=0, highlightthickness=0, relief="flat")
-        self.scrollbar.grid(row=0, column=2, sticky="ns", padx=(4, 0))
-        for pane in (self.old_pane, self.new_pane):
-            pane.code.configure(yscrollcommand=self._code_scrolled)
+        self.old_pane = DiffPane(panel, "old", self._scroll_from_pane)
+        self.new_pane = DiffPane(panel, "new", self._scroll_from_pane)
+        self.old_pane.frame.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
+        self.new_pane.frame.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
 
         self.empty_label = tk.Label(
             panel, bg=SURFACE_RAISED, fg=MUTED, font=UI_FONT,
-            text="Waiting for code...", takefocus=0)
+            text="Waiting for code...", takefocus=0, padx=12, pady=6)
         self.empty_label.place(relx=0.5, rely=0.5, anchor="center")
+        self.empty_labels.append(self.empty_label)
+        self.empty_bodies.append(body)
 
-    def _scroll_all(self, *args):
+    def _build_title_bar(self, window):
+        title_bar = tk.Frame(window, bg=SURFACE, height=38)
+        title_bar.pack(fill="x")
+        title_bar.pack_propagate(False)
+        self.title_bar = title_bar
+        left = tk.Frame(title_bar, bg=SURFACE)
+        left.pack(side="left", fill="y")
+        icon = tk.Label(
+            left, bg=ACCENT_BG, fg=ACCENT, font=UI_BOLD,
+            text="◇", padx=8, pady=3)
+        icon.pack(side="left", padx=(10, 7), pady=6)
+        title = tk.Label(
+            left, bg=SURFACE, fg=FG, font=TITLE_FONT,
+            text="LiveCode", anchor="w")
+        title.pack(side="left", fill="y")
+
+        controls = tk.Frame(title_bar, bg=SURFACE, width=138, height=38)
+        controls.pack(side="right", fill="y")
+        controls.pack_propagate(False)
+        self.minimize_button = self._window_button(
+            controls, "–", self.minimize)
+        self.maximize_button = self._window_button(
+            controls, "□", self.toggle_maximize)
+        self.close_button = self._window_button(
+            controls, "✕", self.close, close=True)
+        for widget in (title_bar, left, icon, title):
+            widget.bind("<ButtonPress-1>", self._start_drag)
+            widget.bind("<B1-Motion>", self._drag)
+            widget.bind("<ButtonRelease-1>", self._end_drag)
+            widget.bind(
+                "<Double-Button-1>", lambda event: self.toggle_maximize())
+
+    def _window_button(self, parent, text, command, close=False):
+        button = tk.Button(
+            parent, text=text, command=command, takefocus=0,
+            bg=SURFACE, fg=FG,
+            activebackground=CLOSE_HOVER if close else HOVER,
+            activeforeground="#ffffff" if close else FG,
+            font=WINDOW_BUTTON_FONT, relief="flat", bd=0,
+            highlightthickness=0, width=3, height=1, padx=0, pady=0)
+        button.pack(side="left", fill="both", expand=True)
+
+        def enter(event):
+            button.configure(bg=CLOSE_HOVER if close else HOVER,
+                             fg="#ffffff" if close else FG)
+
+        def leave(event):
+            button.configure(bg=SURFACE, fg=FG)
+
+        button.bind("<Enter>", enter)
+        button.bind("<Leave>", leave)
+        return button
+
+    def _build_header(self, window):
+        header = tk.Frame(window, bg=SURFACE)
+        header.pack(fill="x", padx=12, pady=(8, 10))
+        right = tk.Frame(header, bg=SURFACE)
+        right.pack(side="right", padx=(12, 0))
+        status_dot = tk.Label(
+            right, text="●", bg=SURFACE, fg=ACCENT, font=("Segoe UI", 9))
+        status_dot.pack(side="left")
+        self.status_dots.append(status_dot)
+        status_label = tk.Label(
+            right, bg=SURFACE, fg=MUTED, font=UI_FONT,
+            textvariable=self.status_text, padx=8)
+        status_label.pack(side="left")
+        self.status_labels.append(status_label)
+        tool_label = tk.Label(
+            right, bg=ACCENT_BG, fg=ACCENT,
+            font=("Segoe UI Semibold", 8), padx=8, pady=3,
+            textvariable=self.tool_text)
+        tool_label.pack(side="left", padx=(8, 0))
+
+        file_box = tk.Frame(header, bg=SURFACE)
+        file_box.pack(side="left", fill="x", expand=True)
+        icon_label = tk.Label(
+            file_box, bg=ACCENT_BG, fg=ACCENT, font=UI_BOLD,
+            padx=8, pady=4, textvariable=self.icon_text)
+        icon_label.pack(side="left", padx=(0, 8), pady=3)
+        file_label = tk.Label(
+            file_box, bg=SURFACE, fg=FG, font=UI_BOLD, anchor="w",
+            textvariable=self.file_text)
+        file_label.pack(side="left")
+        added_label = tk.Label(
+            file_box, bg=SURFACE, fg=GREEN, font=UI_BOLD,
+            textvariable=self.added_text)
+        added_label.pack(side="left", padx=(14, 0))
+        removed_label = tk.Label(
+            file_box, bg=SURFACE, fg=RED, font=UI_BOLD,
+            textvariable=self.removed_text)
+        removed_label.pack(side="left", padx=(8, 0))
+        self.token_label = tk.Label(
+            file_box, bg=SURFACE, fg=MUTED, font=UI_FONT,
+            textvariable=self.token_text)
+        self.token_label.pack(side="left", padx=(14, 0))
+        tk.Frame(window, bg=BORDER, height=1).pack(fill="x")
+
+    def _scroll_from_pane(self, pane, event):
+        if event.num == 4:
+            direction = -1
+        elif event.num == 5:
+            direction = 1
+        elif getattr(event, "delta", 0):
+            direction = -1 if event.delta > 0 else 1
+        else:
+            return "break"
+        horizontal = bool(getattr(event, "state", 0) & 0x0001)
         self._syncing_scroll = True
         try:
-            for pane in (self.old_pane, self.new_pane):
-                pane.code.yview(*args)
-                pane.gutter.yview(*args)
+            if horizontal:
+                # Shift+wheel reaches long lines without adding scrollbars.
+                for item in (self.old_pane, self.new_pane):
+                    item.code.xview_scroll(direction * 3, "units")
+            else:
+                source = pane.gutter if event.widget is pane.gutter else pane.code
+                source.yview_scroll(direction, "units")
+                first, _ = source.yview()
+                for item in (self.old_pane, self.new_pane):
+                    item.code.yview_moveto(first)
+                    item.gutter.yview_moveto(first)
         finally:
             self._syncing_scroll = False
-        first, last = self.new_pane.code.yview()
-        self.scrollbar.set(first, last)
-
-    def _code_scrolled(self, first, last):
-        if self._syncing_scroll:
-            return
-        self._syncing_scroll = True
-        try:
-            self.scrollbar.set(first, last)
-            for pane in (self.old_pane, self.new_pane):
-                pane.code.yview_moveto(first)
-                pane.gutter.yview_moveto(first)
-        finally:
-            self._syncing_scroll = False
+        return "break"
 
     def _follow_end(self):
         self._syncing_scroll = True
@@ -428,97 +592,311 @@ class LiveCodeViewer:
             for pane in (self.old_pane, self.new_pane):
                 pane.code.see("end")
                 pane.gutter.see("end")
+            first, _ = self.new_pane.code.yview()
+            for pane in (self.old_pane, self.new_pane):
+                pane.code.yview_moveto(first)
+                pane.gutter.yview_moveto(first)
         finally:
             self._syncing_scroll = False
-        first, last = self.new_pane.code.yview()
-        self.scrollbar.set(first, last)
-        for pane in (self.old_pane, self.new_pane):
-            pane.gutter.yview_moveto(first)
 
     def _set_status(self, text, color=MUTED, dot=ACCENT):
-        self.status_label.configure(text=text, fg=color)
-        self.status_dot.configure(fg=dot)
+        self.status_text.set(text)
+        for status_label in self.status_labels:
+            status_label.configure(fg=color)
+        for status_dot in self.status_dots:
+            status_dot.configure(fg=dot)
+
+    def _update_token_label(self):
+        if self.session_request is None:
+            self.token_text.set("Tokens: —")
+            return
+        request_id = self.session_request
+        if request_id in self.exact_tokens:
+            total = self.tokens.get(request_id)
+            self.token_text.set(
+                "Tokens: —" if total is None else f"Tokens: {total:,}")
+            return
+        estimate = self.token_estimates.get(request_id)
+        self.token_text.set(
+            "Tokens: —" if estimate is None
+            else f"Tokens: ~{estimate:,}")
+
+    def _set_tokens(self, request_id, total):
+        if self.session_request is not None and request_id != self.session_request:
+            return
+        self.tokens[request_id] = total
+        self.exact_tokens.add(request_id)
+        self._update_token_label()
+
+    def _set_token_estimate(self, request_id, total):
+        if self.session_request is not None and request_id != self.session_request:
+            return
+        if request_id in self.exact_tokens:
+            return
+        self.token_estimates[request_id] = total
+        self._update_token_label()
 
     def _reset(self):
         self.old_pane.render([], "text")
         self.new_pane.render([], "text")
-        self.file_label.configure(text="Waiting for file...")
-        self.icon_label.configure(text="•")
-        self.added_label.configure(text="+0")
-        self.removed_label.configure(text="-0")
-        self.tool_label.configure(text="IDLE")
+        self.file_text.set("Waiting for file...")
+        self.icon_text.set("•")
+        self.added_text.set("+0")
+        self.removed_text.set("-0")
+        self.tool_text.set("IDLE")
+        self.token_text.set("Tokens: —")
         self._set_status("READY")
-        self.empty_label.place(relx=0.5, rely=0.5, anchor="center")
-        self.empty_label.lift()
+        for empty_label in self.empty_labels:
+            empty_label.place(relx=0.5, rely=0.5, anchor="center")
+            empty_label.lift()
         self._follow_end()
 
-    def _style_window(self):
+    def _configure_win32(self):
+        """Set 64-bit-safe prototypes before using window handles."""
+        user32 = ctypes.windll.user32
+        gdi32 = ctypes.windll.gdi32
+        user32.GetForegroundWindow.restype = ctypes.c_void_p
+        user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+        user32.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        user32.GetWindowLongW.restype = ctypes.c_long
+        user32.SetWindowLongW.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_long]
+        user32.SetWindowLongW.restype = ctypes.c_long
+        user32.SetWindowPos.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+        user32.SetWindowPos.restype = ctypes.c_int
+        user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        user32.IsIconic.argtypes = [ctypes.c_void_p]
+        user32.IsIconic.restype = ctypes.c_int
+        user32.MonitorFromWindow.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        user32.MonitorFromWindow.restype = ctypes.c_void_p
+        user32.GetMonitorInfoW.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(MONITORINFO)]
+        user32.GetMonitorInfoW.restype = ctypes.c_int
+        user32.SetWindowRgn.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+        user32.SetWindowRgn.restype = ctypes.c_int
+        gdi32.CreateRoundRectRgn.argtypes = [ctypes.c_int] * 6
+        gdi32.CreateRoundRectRgn.restype = ctypes.c_void_p
+        dwmapi = ctypes.windll.dwmapi
+        dwmapi.DwmSetWindowAttribute.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_uint]
+        dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
+
+    def _style_window(self, hwnd):
         try:
             dark = ctypes.c_int(1)
             ctypes.windll.dwmapi.DwmSetWindowAttribute(
-                self.hwnd, 20, ctypes.byref(dark), ctypes.sizeof(dark))
+                hwnd, 20, ctypes.byref(dark), ctypes.sizeof(dark))
             corner = ctypes.c_int(2)
             ctypes.windll.dwmapi.DwmSetWindowAttribute(
-                self.hwnd, 33, ctypes.byref(corner), ctypes.sizeof(corner))
+                hwnd, 33, ctypes.byref(corner), ctypes.sizeof(corner))
         except Exception:
             pass
+        user32 = ctypes.windll.user32
+        style = user32.GetWindowLongW(hwnd, GWL_STYLE)
+        extended = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        user32.SetWindowLongW(
+            hwnd, GWL_STYLE,
+            style | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)
+        # A tool window has no taskbar button.  Keep the window in the
+        # taskbar while WS_EX_NOACTIVATE preserves the coding app's focus.
+        extended = (
+            (extended | WS_EX_APPWINDOW | WS_EX_NOACTIVATE)
+            & ~WS_EX_TOOLWINDOW
+        )
+        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, extended)
+        self._set_window_region()
 
-    def _prepare(self):
+    def _set_window_region(self):
+        if self.closed or not hasattr(self, "hwnd"):
+            return
+        try:
+            width = self.window.winfo_width()
+            height = self.window.winfo_height()
+            if width < 2 or height < 2 or (width, height) == self._region_size:
+                return
+            self._region_size = (width, height)
+            region = ctypes.windll.gdi32.CreateRoundRectRgn(
+                0, 0, width, height, 16, 16)
+            if region:
+                # The system owns the region after a successful SetWindowRgn.
+                ctypes.windll.user32.SetWindowRgn(self.hwnd, region, True)
+        except (OSError, tk.TclError):
+            pass
+
+    def _window_configured(self, event):
+        if event.widget is not self.window or self.closed:
+            return
+        if self._region_job is not None:
+            try:
+                self.root.after_cancel(self._region_job)
+            except tk.TclError:
+                pass
+        self._region_job = self.root.after_idle(self._region_changed)
+
+    def _region_changed(self):
+        self._region_job = None
+        self._set_window_region()
+
+    def _work_area(self):
+        """Return the current monitor's work area, excluding its taskbar."""
+        user32 = ctypes.windll.user32
+        monitor = user32.MonitorFromWindow(self.hwnd, 2)
+        info = MONITORINFO()
+        info.cbSize = ctypes.sizeof(info)
+        if monitor and user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+            area = info.rcWork
+        else:
+            area = wintypes.RECT()
+            user32.SystemParametersInfoW(0x30, 0, ctypes.byref(area), 0)
+        return area.left, area.top, area.right, area.bottom
+
+    def _set_bounds(self, x, y, width, height, topmost=False):
         user32 = ctypes.windll.user32
         front = user32.GetForegroundWindow()
-        self.window.minsize(720, 440)
-        self.window.geometry("1100x700+-32000+-32000")
-        self.window.deiconify()
-        self.window.update()
-        self.hwnd = int(self.window.wm_frame(), 16)
-        self._style_window()
-        style = user32.GetWindowLongW(self.hwnd, -20)
-        user32.SetWindowLongW(self.hwnd, -20, style | 0x08000000)
-        user32.ShowWindow(self.hwnd, 0)
+        after = wintypes.HWND(-1) if topmost else None
+        flags = SWP_NOACTIVATE | SWP_FRAMECHANGED
+        if not topmost:
+            flags |= SWP_NOZORDER
+        user32.SetWindowPos(
+            self.hwnd, after, x, y, width, height, flags)
+        if front and front != self.hwnd:
+            user32.SetForegroundWindow(front)
+        self.window.update_idletasks()
+        self._set_window_region()
+
+    def _prepare(self):
+        self._configure_win32()
+        user32 = ctypes.windll.user32
+        front = user32.GetForegroundWindow()
+        window = self.window
+        window.minsize(640, 400)
+        window.geometry("1100x700+-32000+-32000")
+        window.deiconify()
+        window.update()
+        hwnd = int(window.wm_frame(), 16)
+        self.hwnds.append(hwnd)
+        self.hwnd = hwnd
+        self._style_window(hwnd)
+        self._show()
         if front:
             user32.SetForegroundWindow(front)
 
     def _show(self):
-        if self.visible:
+        if self.closed:
             return
         user32 = ctypes.windll.user32
-        area = wintypes.RECT()
-        user32.SystemParametersInfoW(0x30, 0, ctypes.byref(area), 0)
-        width = min(1100, area.right - area.left - 40)
-        height = min(700, area.bottom - area.top - 40)
-        user32.SetWindowPos(
-            self.hwnd, wintypes.HWND(-1), area.right - width - 20,
-            area.bottom - height - 20, width, height, 0x0010 | 0x0040)
+        front = user32.GetForegroundWindow()
+        if user32.IsIconic(self.hwnd):
+            # ShowWindow(SW_RESTORE) can activate a window; put focus straight
+            # back on the app that was using the coding session.
+            user32.ShowWindow(self.hwnd, SW_RESTORE)
+            self.visible = True
+            self.window.update_idletasks()
+            self._set_window_region()
+            if front and front != self.hwnd:
+                user32.SetForegroundWindow(front)
+            return
+        if self.visible:
+            return
+        left, top, right, bottom = self._work_area()
+        width = max(320, min(1100, right - left - 40))
+        height = max(240, min(700, bottom - top - 40))
+        x = max(left, right - width - 20)
+        y = max(top, bottom - height - 20)
+        # SWP_NOACTIVATE preserves the coding app's keyboard focus.
+        self._set_bounds(x, y, width, height, topmost=True)
         self.visible = True
 
-    def _conceal(self):
-        ctypes.windll.user32.ShowWindow(self.hwnd, 0)
-        self.visible = False
+    def minimize(self):
+        if self.closed or not hasattr(self, "hwnd"):
+            return
+        self.drag_offset = None
+        ctypes.windll.user32.ShowWindow(self.hwnd, SW_MINIMIZE)
 
-    def hide(self):
-        self.user_hidden = True
-        if self.hide_job is not None:
-            self.window.after_cancel(self.hide_job)
-            self.hide_job = None
-        self._conceal()
+    def toggle_maximize(self):
+        if self.closed or not hasattr(self, "hwnd"):
+            return
+        self.drag_offset = None
+        if self.maximized:
+            geometry = self.restore_geometry or "1100x700"
+            self.maximized = False
+            self.restore_geometry = None
+            self.maximize_button.configure(text="□")
+            self.window.geometry(geometry)
+            self.window.update_idletasks()
+            self._set_window_region()
+            return
+        self.window.update_idletasks()
+        self.restore_geometry = (
+            f"{self.window.winfo_width()}x{self.window.winfo_height()}"
+            f"{self.window.winfo_x():+d}{self.window.winfo_y():+d}")
+        left, top, right, bottom = self._work_area()
+        self.maximized = True
+        self.maximize_button.configure(text="❐")
+        self._set_bounds(left, top, right - left, bottom - top)
+
+    def _start_drag(self, event):
+        if self.closed or self.maximized:
+            return "break"
+        self.drag_offset = (
+            event.x_root - self.window.winfo_x(),
+            event.y_root - self.window.winfo_y())
+        return "break"
+
+    def _drag(self, event):
+        if self.drag_offset is None or self.maximized:
+            return "break"
+        x = event.x_root - self.drag_offset[0]
+        y = event.y_root - self.drag_offset[1]
+        self.window.geometry(f"{x:+d}{y:+d}")
+        return "break"
+
+    def _end_drag(self, event):
+        self.drag_offset = None
+        return "break"
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            self.root.destroy()
+        except tk.TclError:
+            pass
+
+    def _start_session(self, request_id):
+        if request_id == self.session_request:
+            return
+        self.session_request = request_id
+        self.current = None
+        self.states = {}
+        self.tokens = {}
+        self.token_estimates = {}
+        self.exact_tokens = set()
+        self.prompt_active = True
+        self._reset()
+        self._set_status("PROMPT ACTIVE", ACCENT, ACCENT)
+        self._show()
 
     def _start(self, key, tool):
-        self.user_hidden = False
-        if self.hide_job is not None:
-            self.window.after_cancel(self.hide_job)
-            self.hide_job = None
+        request_id = key.split(":", 1)[0]
+        if request_id != self.session_request:
+            self._start_session(request_id)
         if key != self.current:
             self.current = key
             self.states[key] = {
                 "tool": tool, "path": "", "old": "", "new": "",
                 "signature": None,
             }
-            self._reset()
         state = self.states[key]
-        self.tool_label.configure(text=tool.replace("_", " ").upper())
-        self.file_label.configure(
-            text=file_name(state["path"]) if state["path"] else "Preparing...")
-        self.icon_label.configure(text=file_icon(state["path"]))
+        self.tool_text.set(tool.replace("_", " ").upper())
+        self.file_text.set(
+            file_name(state["path"]) if state["path"] else "Preparing...")
+        self.icon_text.set(file_icon(state["path"]))
+        self._update_token_label()
         self._set_status("STREAMING", ACCENT, ACCENT)
         self._show()
 
@@ -566,42 +944,55 @@ class LiveCodeViewer:
         finally:
             self._syncing_scroll = False
         added, removed = diff_counts(rows)
-        self.added_label.configure(text=f"+{added}")
-        self.removed_label.configure(text=f"-{removed}")
-        self.file_label.configure(
-            text=file_name(path) if path else
+        self.added_text.set(f"+{added}")
+        self.removed_text.set(f"-{removed}")
+        self.file_text.set(
+            file_name(path) if path else
             ("Untitled" if rows else "Waiting for file..."))
-        self.icon_label.configure(text=file_icon(path))
-        if rows:
-            self.empty_label.place_forget()
-        else:
-            self.empty_label.place(relx=0.5, rely=0.5, anchor="center")
-            self.empty_label.lift()
+        self.icon_text.set(file_icon(path))
+        for empty_label in self.empty_labels:
+            if rows:
+                empty_label.place_forget()
+            else:
+                empty_label.place(relx=0.5, rely=0.5, anchor="center")
+                empty_label.lift()
         self._follow_end()
 
     def _end(self, key):
-        if key != self.current or self.hide_job is not None:
+        if key != self.current or not self.prompt_active:
             return
-        self._set_status("FINISHED", GREEN, GREEN)
-        self.hide_job = self.window.after(1500, lambda: self._hide_if_current(key))
+        # A prompt can contain several tool calls. Keep the current diff and
+        # session visible until the request's prompt_end event arrives.
+        self._set_status("PROMPT ACTIVE", ACCENT, ACCENT)
 
-    def _hide_if_current(self, key):
-        self.hide_job = None
-        if key == self.current and not self.user_hidden:
-            self.user_hidden = True
-            self._conceal()
+    def _end_prompt(self, request_id):
+        if request_id != self.session_request:
+            return
+        self.prompt_active = False
+        self._set_status("PROMPT COMPLETE", GREEN, GREEN)
+        self._show()
 
     def _event(self, event):
         if not event:
             return
-        if event[0] == "start":
+        if event[0] == "prompt_start":
+            self._start_session(event[1])
+        elif event[0] == "prompt_end":
+            self._end_prompt(event[1])
+        elif event[0] == "start":
             self._start(event[1], event[2])
         elif event[0] == "update":
             self._update(event[1], event[2], event[3], event[4])
         elif event[0] == "end":
             self._end(event[1])
+        elif event[0] == "tokens":
+            self._set_tokens(event[1], event[2])
+        elif event[0] == "token_estimate":
+            self._set_token_estimate(event[1], event[2])
 
     def _poll(self):
+        if self.closed:
+            return
         try:
             while True:
                 self._event(self.queue.get_nowait())
@@ -621,7 +1012,15 @@ def main():
     except OSError:
         return
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    ctypes.windll.user32.SetProcessDPIAware()
+    if os.environ.get("LIVECODE_RELOAD") == "1":
+        reload.start(server)
+    user32 = ctypes.windll.user32
+    try:
+        # Per-monitor V2 makes GetMonitorInfo work areas DPI-correct.
+        if not user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+            user32.SetProcessDPIAware()
+    except (AttributeError, OSError):
+        user32.SetProcessDPIAware()
     try:
         root = tk.Tk()
         LiveCodeViewer(root, server)

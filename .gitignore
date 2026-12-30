@@ -5,3 +5,5 @@ __pycache__/
 .livecode_config.json.tmp
 .livecode_viewer.pid
 .livecode_launcher.pid
+reload-error.log
+dist/

@@ -217,6 +217,18 @@ class LauncherTests(unittest.TestCase):
         self.assertFalse(supervisor.start_viewer(processes=[]))
         self.assertEqual(self.factory.calls, [])
 
+    def test_startup_and_start_menu_shortcuts_open_the_app(self):
+        self.assertFalse(launcher.DEFAULT_CONFIG["startup"])
+        with mock.patch.dict(launcher.os.environ, {"APPDATA": self.tempdir.name}):
+            with mock.patch.object(launcher, "create_shortcut") as create:
+                launcher.set_startup_enabled(True, "pythonw.exe")
+                launcher.set_start_menu_enabled(True, "pythonw.exe")
+        self.assertEqual(create.call_count, 2)
+        for call in create.call_args_list:
+            self.assertIn("--start", call.args[2])
+            self.assertNotIn("--hidden", call.args[2])
+            self.assertNotIn("--gui", call.args[2])
+
     def test_hidden_supervisor_matching(self):
         processes = [{
             "Name": "pythonw.exe",

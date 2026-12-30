@@ -5,6 +5,7 @@ import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 
 import relay
 from partial_json import extract_string
@@ -98,6 +99,104 @@ class PartialJsonTests(unittest.TestCase):
     def test_nested_values_are_skipped(self):
         buf = '{"other":{"content":"bad"},"content":"yes"'
         self.assertEqual(extract_string(buf, "content"), "yes")
+
+
+class UsageTests(unittest.TestCase):
+    def test_total_tokens_event_without_choices(self):
+        events = queue.Queue()
+        parser = relay.SSEParser(events, "request-1")
+        parser.feed(
+            b'data: {"choices":[],"usage":{"total_tokens":42}}\n\n')
+        parser.close()
+        parser.thread.join(2)
+        self.assertFalse(parser.thread.is_alive())
+        self.assertEqual(list(events.queue), [
+            ("prompt_start", "request-1"),
+            ("tokens", "request-1", 42),
+            ("prompt_end", "request-1"),
+        ])
+
+    def test_prompt_events_surround_the_whole_request(self):
+        events = queue.Queue()
+        parser = relay.SSEParser(events, "request-2")
+        parser.feed(sse(tool_delta(0, "w", "write", '{"filePath":"a.py","content":"x"}')))
+        parser.close()
+        parser.thread.join(2)
+        self.assertFalse(parser.thread.is_alive())
+        self.assertEqual(events.queue[0], ("prompt_start", "request-2"))
+        self.assertEqual(events.queue[-1], ("prompt_end", "request-2"))
+        self.assertIn(("end", "request-2:0"), list(events.queue))
+
+    def test_prompt_and_completion_token_fallback(self):
+        usage = {"usage": {"prompt_tokens": 7, "completion_tokens": 5}}
+        self.assertEqual(relay.usage_token_count(usage), 12)
+        self.assertIsNone(relay.usage_token_count({"usage": {}}))
+
+    def test_request_prompt_estimate_uses_message_text(self):
+        body = json.dumps({
+            "messages": [
+                {"role": "system", "content": "Be concise"},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "Hello"},
+                    {"type": "text", "text": "world"},
+                ]},
+            ],
+        }).encode()
+        self.assertEqual(
+            relay.prompt_text_from_request(body), "Be concise\nHello\nworld")
+        self.assertEqual(relay.prompt_text_from_request(b"not json"), "not json")
+        self.assertEqual(relay.prompt_text_from_request(b'{"messages": []}'), "")
+
+    def test_live_estimates_grow_with_streamed_text(self):
+        events = queue.Queue()
+        parser = relay.SSEParser(events, "request-live", "12345678")
+        parser.feed(sse({"content": "abcd"}))
+        parser.feed(sse({"content": "efgh"}))
+        parser.close()
+        parser.thread.join(2)
+        self.assertFalse(parser.thread.is_alive())
+        estimates = [event for event in events.queue
+                     if event[0] == "token_estimate"]
+        self.assertEqual(estimates, [
+            ("token_estimate", "request-live", 2),
+            ("token_estimate", "request-live", 3),
+            ("token_estimate", "request-live", 4),
+        ])
+
+    def test_prompt_estimate_can_be_supplied_after_session_start(self):
+        events = queue.Queue()
+        parser = relay.SSEParser(events, "request-prompt")
+        parser.set_prompt_text("12345678")
+        parser.feed(sse({"content": "abcd"}))
+        parser.close()
+        parser.thread.join(2)
+        self.assertFalse(parser.thread.is_alive())
+        estimates = [event for event in events.queue
+                     if event[0] == "token_estimate"]
+        self.assertEqual(estimates, [
+            ("token_estimate", "request-prompt", 2),
+            ("token_estimate", "request-prompt", 3),
+        ])
+        self.assertEqual(events.queue[0], ("prompt_start", "request-prompt"))
+        self.assertEqual(events.queue[-1], ("prompt_end", "request-prompt"))
+
+    def test_exact_usage_replaces_live_estimate(self):
+        events = queue.Queue()
+        parser = relay.SSEParser(events, "request-exact", "12345678")
+        parser.feed(sse({"content": "abcd"}))
+        parser.feed(
+            b'data: {"choices":[],"usage":{"total_tokens":42}}\n\n')
+        parser.feed(sse({"content": "ignored"}))
+        parser.close()
+        parser.thread.join(2)
+        self.assertFalse(parser.thread.is_alive())
+        self.assertIn(("tokens", "request-exact", 42), events.queue)
+        estimates = [event for event in events.queue
+                     if event[0] == "token_estimate"]
+        self.assertEqual(estimates, [
+            ("token_estimate", "request-exact", 2),
+            ("token_estimate", "request-exact", 3),
+        ])
 
 
 class RelayTests(unittest.TestCase):
