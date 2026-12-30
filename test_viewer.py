@@ -40,17 +40,17 @@ def bare_viewer():
 
 
 class ViewerDisplayTests(unittest.TestCase):
-    def test_header_contains_only_the_filename(self):
+    def test_header_contains_project_and_filename(self):
         live = bare_viewer()
         live._set_file(r"C:\project\main.js")
-        self.assertEqual(live.file_text.get(), "main.js")
+        self.assertEqual(live.file_text.get(), "LiveCode / main.js")
         self.assertEqual(live.title_text.get(), "LiveCode")
         self.assertEqual(live.window.title_value, "LiveCode")
 
         live._set_file("/project/styles/site.css")
-        self.assertEqual(live.file_text.get(), "site.css")
+        self.assertEqual(live.file_text.get(), "LiveCode / site.css")
         live._set_file("")
-        self.assertEqual(live.file_text.get(), "")
+        self.assertEqual(live.file_text.get(), "LiveCode")
 
     def test_tokens_total_all_requests_and_replace_estimates(self):
         live = bare_viewer()

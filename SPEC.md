@@ -92,8 +92,8 @@ mistaken for the field.
 - A rounded Windows 11-style title bar provides drag, minimize, maximize/restore, and
   close controls. The Melior Industries logo is used in the title bar and as the
   Windows application icon. The window title is always `LiveCode`; the header shows
-  only the filename, including its extension, such as `main.js`. The window has a
-  taskbar button and can be restored by later activity.
+  the project name followed by the filename, such as `LiveCode / main.js`. The window
+  has a taskbar button and can be restored by later activity.
 - Dark orange-accented theme, Consolas monospace text, aligned Original/Modified panes,
   line numbers, `+`/`-` gutters, red removed rows, green added rows, syntax highlighting,
   scrollbar-free synchronized wheel scrolling (Shift+wheel for horizontal movement),

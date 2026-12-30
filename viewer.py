@@ -186,14 +186,6 @@ def summarize_token_usage(tokens, token_estimates, exact_tokens):
     return total, has_estimate
 
 
-def file_icon(path):
-    extension = os.path.splitext(path)[1].lower().lstrip(".")
-    return {
-        "py": "Py", "js": "JS", "ts": "TS", "css": "#",
-        "html": "<>", "json": "{}", "md": "M", "txt": "Txt",
-    }.get(extension, "•")
-
-
 def language_for_path(path):
     extension = os.path.splitext(path)[1].lower().lstrip(".")
     return {
@@ -413,7 +405,7 @@ class LiveCodeViewer:
         self.prompt_active = False
         self.closed = False
         self._syncing_scroll = False
-        self.file_text = tk.StringVar(value="")
+        self.file_text = tk.StringVar(value="LiveCode")
         self.title_text = tk.StringVar(value="LiveCode")
         self.added_text = tk.StringVar(value="+0")
         self.removed_text = tk.StringVar(value="-0")
@@ -423,7 +415,6 @@ class LiveCodeViewer:
         self.tokens = {}
         self.token_estimates = {}
         self.exact_tokens = set()
-        self.icon_text = tk.StringVar(value="•")
         self.status_dots = []
         self.status_labels = []
         self.empty_labels = []
@@ -580,10 +571,6 @@ class LiveCodeViewer:
 
         file_box = tk.Frame(header, bg=SURFACE)
         file_box.pack(side="left", fill="x", expand=True)
-        icon_label = tk.Label(
-            file_box, bg=ACCENT_BG, fg=ACCENT, font=UI_BOLD,
-            padx=8, pady=4, textvariable=self.icon_text)
-        icon_label.pack(side="left", padx=(0, 8), pady=3)
         file_label = tk.Label(
             file_box, bg=SURFACE, fg=FG, font=UI_BOLD, anchor="w",
             textvariable=self.file_text)
@@ -643,9 +630,9 @@ class LiveCodeViewer:
             self._syncing_scroll = False
 
     def _set_file(self, path):
-        """Show only the filename in the header; keep the app title plain."""
+        """Show the project name followed by the filename in the header."""
         name = file_name(path)
-        self.file_text.set(name)
+        self.file_text.set(f"LiveCode / {name}" if name else "LiveCode")
         self.title_text.set("LiveCode")
         self.window.title("LiveCode")
 
@@ -684,7 +671,6 @@ class LiveCodeViewer:
         self.old_pane.render([], "text")
         self.new_pane.render([], "text")
         self._set_file("")
-        self.icon_text.set("•")
         self.added_text.set("+0")
         self.removed_text.set("-0")
         self.tool_text.set("IDLE")
@@ -953,7 +939,6 @@ class LiveCodeViewer:
         state = self.states[key]
         self.tool_text.set(tool.replace("_", " ").upper())
         self._set_file(state["path"])
-        self.icon_text.set(file_icon(state["path"]))
         self._update_token_label()
         self._set_status("STREAMING", ACCENT, ACCENT)
         self._show()
@@ -1007,7 +992,6 @@ class LiveCodeViewer:
         self.added_text.set(f"+{added}")
         self.removed_text.set(f"-{removed}")
         self._set_file(path)
-        self.icon_text.set(file_icon(path))
         for empty_label in self.empty_labels:
             if rows:
                 empty_label.place_forget()

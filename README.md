@@ -60,8 +60,8 @@ The viewer listens on `127.0.0.1:8081` by default. `LIVECODE_PORT` and
 
 The window uses a Windows 11 title bar with minimize, maximize/restore, and close
 buttons. Drag its title bar to move it; double-click the title bar to maximize or
-restore it. The window title is always `LiveCode`; the header shows only the
-filename, including its extension (for example, `main.js`). Mouse-wheel scrolling
+restore it. The window title is always `LiveCode`; the header shows the project
+name followed by the filename, such as `LiveCode / main.js`. Mouse-wheel scrolling
 stays synchronized between Original and Modified, and Shift+wheel scrolls long
 lines horizontally without scrollbars. The token count covers the entire viewer
 session and remains accumulated across prompts. Estimates are prefixed with `~`;
