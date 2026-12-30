@@ -366,7 +366,7 @@ class RelayHandler(BaseHTTPRequestHandler):
         value = self.server.upstream
         parts = urlsplit(value if "://" in value else "http://" + value)
         cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
-        return cls(parts.hostname, parts.port or (443 if parts.scheme == "https" else 80), timeout=1800)
+        return cls(parts.hostname, parts.port or (443 if parts.scheme == "https" else 80), timeout=3600)
 
     def _send_response(self, response):
         chunked = bool(getattr(response, "chunked", False))

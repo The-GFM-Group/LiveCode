@@ -73,7 +73,11 @@ mistaken for the field.
   always send `prompt_end` and tool `end` events, including after errors or disconnects.
 - While a response streams, send `token_estimate(request_id, count)` using a small
   dependency-free estimate. Send `tokens(request_id, count)` when the API provides
-  exact usage; exact usage replaces the estimate. Request bytes remain unchanged.
+  exact usage (`usage.total_tokens`, falling back to `prompt_tokens +
+  completion_tokens`); exact usage replaces the estimate for that request. The
+  viewer sums all requests into one session-wide total, which survives new prompts.
+  If any request is still estimated, the combined total is prefixed with `~`.
+  Request bytes remain unchanged.
 - A parsing or window failure must never break or delay forwarding.
 
 ## viewer.py
@@ -88,13 +92,14 @@ mistaken for the field.
 - A rounded Windows 11-style title bar provides drag, minimize, maximize/restore, and
   close controls. The Melior Industries logo is used in the title bar and as the
   Windows application icon. The window title is always `LiveCode`; the header shows
-  `LiveCode - <filename>` when a file is available. The window has a taskbar button
-  and can be restored by later activity.
+  only the filename, including its extension, such as `main.js`. The window has a
+  taskbar button and can be restored by later activity.
 - Dark orange-accented theme, Consolas monospace text, aligned Original/Modified panes,
   line numbers, `+`/`-` gutters, red removed rows, green added rows, syntax highlighting,
   scrollbar-free synchronized wheel scrolling (Shift+wheel for horizontal movement),
-  filename, added/removed counts, token count, and the footer
-  `© 2027 Melior Industries`. Estimated tokens are prefixed with `~` until exact usage.
+  filename, added/removed counts, session-wide token count, and the footer
+  `© 2027 Melior Industries`. Estimates are prefixed with `~`; exact usage replaces
+  the estimate for that request without resetting totals from earlier requests.
 - Text grows as it arrives and follows the newest line. The diff is rebuilt from the
   current partial old/new text when an update arrives.
 - For `edit`, removed text is on the old pane and new text is on the new pane. Patches
@@ -109,8 +114,9 @@ mistaken for the field.
 ## Tests
 
 `test_relay.py` and `test_launcher.py` use `unittest`. Relay tests start a fake
-upstream and check streamed bytes, events, errors, and partial JSON handling. Launcher
-tests use fake processes and do not start a viewer.
+upstream and check streamed bytes, events, errors, token usage, and partial JSON
+handling. Launcher tests use fake processes and do not start a viewer. Viewer tests
+check filename-only headers and cumulative token totals without creating a window.
 
 Run:
 

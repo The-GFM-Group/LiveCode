@@ -44,6 +44,7 @@ HOVER = "#2b2f3a"
 CLOSE_HOVER = "#c42b1c"
 
 # Win32 values used by the small Windows 11 window wrapper below.
+APP_ID = "MeliorIndustries.LiveCode"
 GWL_STYLE = -16
 GWL_EXSTYLE = -20
 WS_SYSMENU = 0x00080000
@@ -167,6 +168,22 @@ def file_name(path):
     if not path:
         return ""
     return path.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1] or path
+
+
+def summarize_token_usage(tokens, token_estimates, exact_tokens):
+    """Return cumulative usage as ``(total, has_estimate)`` for all requests."""
+    request_ids = set(tokens) | set(token_estimates) | set(exact_tokens)
+    if not request_ids:
+        return None
+    total = 0
+    has_estimate = False
+    for request_id in request_ids:
+        if request_id in exact_tokens:
+            total += tokens.get(request_id, 0)
+        elif request_id in token_estimates:
+            total += token_estimates[request_id]
+            has_estimate = True
+    return total, has_estimate
 
 
 def file_icon(path):
@@ -396,7 +413,7 @@ class LiveCodeViewer:
         self.prompt_active = False
         self.closed = False
         self._syncing_scroll = False
-        self.file_text = tk.StringVar(value="LiveCode")
+        self.file_text = tk.StringVar(value="")
         self.title_text = tk.StringVar(value="LiveCode")
         self.added_text = tk.StringVar(value="+0")
         self.removed_text = tk.StringVar(value="-0")
@@ -626,9 +643,9 @@ class LiveCodeViewer:
             self._syncing_scroll = False
 
     def _set_file(self, path):
-        """Keep the app title plain and show the basename in the header."""
+        """Show only the filename in the header; keep the app title plain."""
         name = file_name(path)
-        self.file_text.set(f"LiveCode - {name}" if name else "LiveCode")
+        self.file_text.set(name)
         self.title_text.set("LiveCode")
         self.window.title("LiveCode")
 
@@ -640,30 +657,24 @@ class LiveCodeViewer:
             status_dot.configure(fg=dot)
 
     def _update_token_label(self):
-        if self.session_request is None:
+        summary = summarize_token_usage(
+            self.tokens, self.token_estimates, self.exact_tokens)
+        if summary is None:
             self.token_text.set("Tokens: —")
             return
-        request_id = self.session_request
-        if request_id in self.exact_tokens:
-            total = self.tokens.get(request_id)
-            self.token_text.set(
-                "Tokens: —" if total is None else f"Tokens: {total:,}")
-            return
-        estimate = self.token_estimates.get(request_id)
-        self.token_text.set(
-            "Tokens: —" if estimate is None
-            else f"Tokens: ~{estimate:,}")
+        total, has_estimate = summary
+        prefix = "~" if has_estimate else ""
+        self.token_text.set(f"Tokens: {prefix}{total:,}")
 
     def _set_tokens(self, request_id, total):
-        if self.session_request is not None and request_id != self.session_request:
-            return
+        # Keep usage for every request in this viewer session. Exact usage
+        # replaces that request's estimate rather than adding a second value.
         self.tokens[request_id] = total
+        self.token_estimates.pop(request_id, None)
         self.exact_tokens.add(request_id)
         self._update_token_label()
 
     def _set_token_estimate(self, request_id, total):
-        if self.session_request is not None and request_id != self.session_request:
-            return
         if request_id in self.exact_tokens:
             return
         self.token_estimates[request_id] = total
@@ -677,7 +688,7 @@ class LiveCodeViewer:
         self.added_text.set("+0")
         self.removed_text.set("-0")
         self.tool_text.set("IDLE")
-        self.token_text.set("Tokens: —")
+        self._update_token_label()
         self._set_status("READY")
         for empty_label in self.empty_labels:
             empty_label.place(relx=0.5, rely=0.5, anchor="center")
@@ -734,10 +745,11 @@ class LiveCodeViewer:
             hwnd, GWL_STYLE,
             style | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)
         # A tool window has no taskbar button.  Keep the window in the
-        # taskbar while WS_EX_NOACTIVATE preserves the coding app's focus.
+        # taskbar. It activates normally when clicked; showing and raising it
+        # never takes the coding app's focus (SWP_NOACTIVATE).
         extended = (
-            (extended | WS_EX_APPWINDOW | WS_EX_NOACTIVATE)
-            & ~WS_EX_TOOLWINDOW
+            (extended | WS_EX_APPWINDOW)
+            & ~(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)
         )
         user32.SetWindowLongW(hwnd, GWL_EXSTYLE, extended)
         self._set_window_region()
@@ -813,6 +825,9 @@ class LiveCodeViewer:
         self.hwnds.append(hwnd)
         self.hwnd = hwnd
         self._style_window(hwnd)
+        # The taskbar only notices the new style when the window is shown again.
+        user32.ShowWindow(hwnd, 0)  # SW_HIDE
+        user32.ShowWindow(hwnd, 8)  # SW_SHOWNA: show without taking focus
         self._show()
         if front:
             user32.SetForegroundWindow(front)
@@ -843,6 +858,16 @@ class LiveCodeViewer:
         # HWND_NOTOPMOST lets another application take priority when clicked.
         self._set_bounds(x, y, width, height)
         self.visible = True
+
+    def _raise(self):
+        """Bring the window above other apps without taking keyboard focus."""
+        user32 = ctypes.windll.user32
+        # HWND_TOPMOST then HWND_NOTOPMOST: on top now, coverable afterwards.
+        # NOSIZE | NOMOVE | NOACTIVATE | SHOWWINDOW
+        for above in (-1, -2):
+            user32.SetWindowPos(
+                wintypes.HWND(self.hwnd), wintypes.HWND(above), 0, 0, 0, 0,
+                0x0001 | 0x0002 | 0x0010 | 0x0040)
 
     def minimize(self):
         if self.closed or not hasattr(self, "hwnd"):
@@ -907,9 +932,8 @@ class LiveCodeViewer:
         self.session_request = request_id
         self.current = None
         self.states = {}
-        self.tokens = {}
-        self.token_estimates = {}
-        self.exact_tokens = set()
+        # Token usage belongs to the whole viewer session, not one prompt.
+        # Keep per-request values so later prompts add to the same total.
         self.prompt_active = True
         self._reset()
         self._set_status("PROMPT ACTIVE", ACCENT, ACCENT)
@@ -919,7 +943,8 @@ class LiveCodeViewer:
         request_id = key.split(":", 1)[0]
         if request_id != self.session_request:
             self._start_session(request_id)
-        if key != self.current:
+        new_call = key != self.current
+        if new_call:
             self.current = key
             self.states[key] = {
                 "tool": tool, "path": "", "old": "", "new": "",
@@ -932,6 +957,8 @@ class LiveCodeViewer:
         self._update_token_label()
         self._set_status("STREAMING", ACCENT, ACCENT)
         self._show()
+        if new_call:
+            self._raise()
 
     @staticmethod
     def _merge_text(seen, value):
@@ -1041,11 +1068,19 @@ def main():
     try:
         server = relay.create_server()
     except OSError:
+        # Already running: opening the app again brings its window forward.
+        user32 = ctypes.windll.user32
+        hwnd = user32.FindWindowW(None, "LiveCode")
+        if hwnd:
+            user32.ShowWindow(hwnd, SW_RESTORE)
+            user32.SetForegroundWindow(hwnd)
         return
     threading.Thread(target=server.serve_forever, daemon=True).start()
     if os.environ.get("LIVECODE_RELOAD") == "1":
         reload.start(server)
     user32 = ctypes.windll.user32
+    # Its own taskbar entry and icon instead of being grouped under Python.
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
     try:
         # Per-monitor V2 makes GetMonitorInfo work areas DPI-correct.
         if not user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):

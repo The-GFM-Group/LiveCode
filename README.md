@@ -60,10 +60,12 @@ The viewer listens on `127.0.0.1:8081` by default. `LIVECODE_PORT` and
 
 The window uses a Windows 11 title bar with minimize, maximize/restore, and close
 buttons. Drag its title bar to move it; double-click the title bar to maximize or
-restore it. The window title is always `LiveCode`; the header shows
-`LiveCode - <filename>` when a file is available. Mouse-wheel scrolling stays synchronized between Original and Modified, and Shift+wheel
-scrolls long lines horizontally without scrollbars. The initial token count is an
-estimate prefixed with `~`; it changes to the exact API usage count when available.
+restore it. The window title is always `LiveCode`; the header shows only the
+filename, including its extension (for example, `main.js`). Mouse-wheel scrolling
+stays synchronized between Original and Modified, and Shift+wheel scrolls long
+lines horizontally without scrollbars. The token count covers the entire viewer
+session and remains accumulated across prompts. Estimates are prefixed with `~`;
+exact API usage replaces the estimate for that request.
 
 ## Agent compatibility
 
@@ -85,7 +87,8 @@ or integration approach. The viewer will not invent diffs for unsupported traffi
 - `reload.py` — optional development reload helper; enable it with `LIVECODE_RELOAD=1`.
 - `melior_logo.svg`, `melior_logo.png`, and `melior_logo.ico` — the Melior Industries logo
   from [meliorindustries.com](https://meliorindustries.com/), used for the app icon.
-- `test_launcher.py`, `test_relay.py`, `test_reload.py` — standard-library unit tests.
+- `test_launcher.py`, `test_relay.py`, `test_reload.py`, `test_release.py`, and
+  `test_viewer.py` — standard-library unit tests.
 - `start-livecode.bat` / `start-livecode.vbs` — easy app launchers.
 - `release.py` and `.github/workflows/release.yml` — tagged GitHub releases.
 
