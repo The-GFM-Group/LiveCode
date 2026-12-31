@@ -46,6 +46,14 @@ WINDOW_BUTTON_FONT = ("Segoe UI", 10)
 HOVER = "#2b2f3a"
 CLOSE_HOVER = "#c42b1c"
 
+# LiveCode opens one window per coding-agent process.  Extra windows step up and
+# left from the corner; requests whose process cannot be identified share one key.
+CASCADE_STEP = 46
+UNKNOWN_SOURCE = "unknown"
+
+# Relay events that change the shared token records, and so every window's total.
+TOKEN_EVENTS = {"tokens", "token_estimate"}
+
 # Win32 values used by the small Windows 11 window wrapper below.
 APP_ID = "MeliorIndustries.LiveCode"
 GWL_STYLE = -16
@@ -348,6 +356,66 @@ def token_store_path():
     return base / "Melior Industries" / "LiveCode" / "tokens.json"
 
 
+def read_token_store(path):
+    """Load the shared settings file, treating damage as an empty store."""
+    if path is None:
+        return {}
+    try:
+        value = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError, TypeError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def load_token_requests(value):
+    """Load valid request records, ignoring a damaged settings file."""
+    requests = {}
+    if not isinstance(value, dict):
+        return requests
+    for request_id, record in value.items():
+        if (not isinstance(request_id, str) or not request_id
+                or not isinstance(record, dict)):
+            continue
+        total = record.get("total")
+        if (not isinstance(total, int) or isinstance(total, bool)
+                or total < 0):
+            continue
+        project = record.get("project", "")
+        if not isinstance(project, str):
+            project = ""
+        requests[request_id] = {
+            "project": project,
+            "total": total,
+            "exact": record.get("exact") is True,
+        }
+    return requests
+
+
+def write_token_store(path, requests, last_project, last_file, last_path):
+    """Save request records plus the last shown project and file."""
+    if path is None:
+        return
+    payload = {
+        "version": 1,
+        "requests": requests,
+        "last_project": last_project,
+        "last_file": last_file,
+        "last_path": last_path,
+    }
+    try:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(path.name + ".tmp")
+        temporary.write_text(
+            json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False),
+            encoding="utf-8")
+        temporary.replace(path)
+    except (OSError, TypeError, ValueError):
+        # A read-only profile must not prevent the relay or diff window from
+        # working; the in-memory totals remain available for this session.
+        pass
+
+
 def language_for_path(path):
     extension = os.path.splitext(path)[1].lower().lstrip(".")
     return {
@@ -557,10 +625,19 @@ class DiffPane:
 
 
 class LiveCodeViewer:
-    def __init__(self, root, server, token_store=None):
+    """One diff window, following the edits of a single coding-agent process."""
+
+    def __init__(self, root, server, token_store=None, host=None, source="",
+                 cascade=0):
         self.root = root
         self.server = server
         self.queue = server.event_queue
+        self.host = host
+        self.source = source or ""
+        self.source_label = ""
+        self.cascade = cascade
+        # The startup window has no process yet; the first agent claims it.
+        self.claimed = host is None
         self.states = {}
         self.current = None
         self.session_request = None
@@ -568,15 +645,24 @@ class LiveCodeViewer:
         self.prompt_active = False
         self.closed = False
         self._syncing_scroll = False
-        self.token_store = (Path(token_store) if token_store is not None
-                            else token_store_path())
-        stored = self._read_token_store()
-        self.token_requests = self._load_token_requests(stored.get("requests"))
-        self.request_projects = {
-            request_id: record["project"]
-            for request_id, record in self.token_requests.items()
-            if record.get("project")
-        }
+        if host is None:
+            self.token_store = (Path(token_store) if token_store is not None
+                                else token_store_path())
+            stored = read_token_store(self.token_store)
+            self.token_requests = load_token_requests(
+                stored.get("requests"))
+            self.request_projects = {
+                request_id: record["project"]
+                for request_id, record in self.token_requests.items()
+                if record.get("project")
+            }
+        else:
+            # Windows share one store: token totals belong to a project, not a
+            # window, so two agents in one repo add up to the same figure.
+            self.token_store = host.token_store
+            stored = host.stored
+            self.token_requests = host.requests
+            self.request_projects = host.request_projects
         self.last_project = stored.get("last_project", "")
         self.last_file = stored.get("last_file", "")
         if not isinstance(self.last_project, str):
@@ -586,6 +672,10 @@ class LiveCodeViewer:
         self.last_path = stored.get("last_path", "")
         if (not isinstance(self.last_path, str) or not self.last_path
                 or is_scratch(self.last_path)):
+            self.last_path = self.last_project = self.last_file = ""
+        if host is not None and source:
+            # A window opened for a second agent starts empty: the file another
+            # process was editing is not this window's history.
             self.last_path = self.last_project = self.last_file = ""
         self.current_path = self.last_path
         self.current_project = self.last_project
@@ -606,6 +696,7 @@ class LiveCodeViewer:
         self.drag_offset = None
         self._region_job = None
         self._region_size = None
+        self._poll_job = None
         root.withdraw()
         try:
             self.logo_photo = tk.PhotoImage(file=str(LOGO_PNG))
@@ -620,62 +711,26 @@ class LiveCodeViewer:
         self._reset()
         self.visible = False
         self._prepare()
-        self.root.after(50, self._poll)
+        if host is None:
+            # Standalone: this window reads the relay itself.  Under LiveCodeApp
+            # the app polls once and routes each event to the right window.
+            self._poll_job = self.root.after(50, self._poll)
 
     def _read_token_store(self):
-        if self.token_store is None:
-            return {}
-        try:
-            value = json.loads(self.token_store.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, ValueError, TypeError):
-            return {}
-        return value if isinstance(value, dict) else {}
+        return read_token_store(self.token_store)
 
     @staticmethod
     def _load_token_requests(value):
-        """Load valid request records, ignoring a damaged settings file."""
-        requests = {}
-        if not isinstance(value, dict):
-            return requests
-        for request_id, record in value.items():
-            if (not isinstance(request_id, str) or not request_id
-                    or not isinstance(record, dict)):
-                continue
-            total = record.get("total")
-            if (not isinstance(total, int) or isinstance(total, bool)
-                    or total < 0):
-                continue
-            project = record.get("project", "")
-            if not isinstance(project, str):
-                project = ""
-            requests[request_id] = {
-                "project": project,
-                "total": total,
-                "exact": record.get("exact") is True,
-            }
-        return requests
+        return load_token_requests(value)
 
     def _save_token_store(self):
-        if self.token_store is None:
+        host = getattr(self, "host", None)
+        if host is not None:
+            # One writer, one file: the app keeps the shared records in memory.
+            host.save(self.last_project, self.last_file, self.last_path)
             return
-        payload = {
-            "version": 1,
-            "requests": self.token_requests,
-            "last_project": self.last_project,
-            "last_file": self.last_file,
-            "last_path": self.last_path,
-        }
-        try:
-            self.token_store.parent.mkdir(parents=True, exist_ok=True)
-            temporary = self.token_store.with_name(self.token_store.name + ".tmp")
-            temporary.write_text(
-                json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False),
-                encoding="utf-8")
-            temporary.replace(self.token_store)
-        except (OSError, TypeError, ValueError):
-            # A read-only profile must not prevent the relay or diff window from
-            # working; the in-memory totals remain available for this session.
-            pass
+        write_token_store(self.token_store, self.token_requests,
+                          self.last_project, self.last_file, self.last_path)
 
     def _header_text(self):
         """Project/folder/file, with "..." standing for any folders in between."""
@@ -898,8 +953,16 @@ class LiveCodeViewer:
         finally:
             self._syncing_scroll = False
 
+    def _source_prefix(self):
+        """Name the agent process once the screen holds more than one window."""
+        host = getattr(self, "host", None)
+        label = getattr(self, "source_label", "")
+        if host is None or len(host.windows) < 2 or not label:
+            return ""
+        return f"{os.path.splitext(label)[0]} \u00b7 "
+
     def _update_header(self):
-        self.file_text.set(self._header_text())
+        self.file_text.set(self._source_prefix() + self._header_text())
         self.title_text.set("LiveCode")
         self.window.title("LiveCode")
 
@@ -1186,8 +1249,11 @@ class LiveCodeViewer:
         left, top, right, bottom = self._work_area()
         width = max(320, min(1100, right - left - 40))
         height = max(240, min(700, bottom - top - 40))
-        x = max(left, right - width - 20)
-        y = max(top, bottom - height - 20)
+        # Extra windows step up and left from the corner so every process and
+        # its title bar stay reachable.
+        step = max(0, getattr(self, "cascade", 0)) * CASCADE_STEP
+        x = max(left, right - width - 20 - step)
+        y = max(top, bottom - height - 20 - step)
         # SWP_NOACTIVATE preserves the coding app's keyboard focus, while
         # HWND_NOTOPMOST lets another application take priority when clicked.
         self._set_bounds(x, y, width, height)
@@ -1257,6 +1323,18 @@ class LiveCodeViewer:
         self._save_token_store()
         self.closed = True
         try:
+            self.window.destroy()
+        except tk.TclError:
+            pass
+        host = getattr(self, "host", None)
+        if host is not None:
+            # Other agents keep their windows; the app quits with the last one.
+            host.window_closed(self)
+            return
+        try:
+            # A cancelled poll stops Tk calling back into a dead window.
+            if getattr(self, "_poll_job", None) is not None:
+                self.root.after_cancel(self._poll_job)
             self.root.destroy()
         except tk.TclError:
             pass
@@ -1441,7 +1519,211 @@ class LiveCodeViewer:
         except Exception:
             pass
         try:
-            self.root.after(50, self._poll)
+            self._poll_job = self.root.after(50, self._poll)
+        except tk.TclError:
+            pass
+
+
+class LiveCodeApp:
+    """Route relay events to one diff window per coding-agent process.
+
+    Several agents can edit at the same time.  Every chat request reaching the
+    relay carries the pid of the process that opened the connection, so each
+    process gets its own window instead of overwriting one shared diff.  The
+    window that opens with the app belongs to no process yet and is handed to
+    whichever agent arrives first.
+    """
+
+    def __init__(self, root, server, token_store=None, window_factory=None):
+        self.root = root
+        self.server = server
+        self.queue = server.event_queue
+        self.token_store = (Path(token_store) if token_store is not None
+                            else token_store_path())
+        self.stored = read_token_store(self.token_store)
+        self.requests = load_token_requests(self.stored.get("requests"))
+        self.request_projects = {
+            request_id: record["project"]
+            for request_id, record in self.requests.items()
+            if record.get("project")
+        }
+        self.last_project = self.stored.get("last_project", "")
+        self.last_file = self.stored.get("last_file", "")
+        self.last_path = self.stored.get("last_path", "")
+        if (not isinstance(self.last_path, str) or not self.last_path
+                or is_scratch(self.last_path)):
+            self.last_path = self.last_project = self.last_file = ""
+        self.windows = []
+        self.by_source = {}
+        self.sources = {}
+        self.labels = {}
+        self.dismissed = set()
+        self.closed = False
+        self.quitting = False
+        self._factory = window_factory or self._make_viewer
+        self._poll_job = None
+        # Every app opens one window before any agent arrives; the first agent
+        # claims it, so a single running agent needs only one window.
+        self._window("")
+        if root is not None:
+            root.withdraw()
+            self._poll_job = root.after(50, self._poll)
+
+    def _make_viewer(self, source, cascade):
+        return LiveCodeViewer(self.root, self.server, host=self,
+                              source=source, cascade=cascade)
+
+    def save(self, last_project, last_file, last_path):
+        """Persist the shared records and the most recent real file."""
+        if last_path and not is_scratch(last_path):
+            self.last_project = last_project or ""
+            self.last_file = last_file or ""
+            self.last_path = last_path
+        write_token_store(self.token_store, self.requests,
+                          self.last_project, self.last_file, self.last_path)
+
+    @staticmethod
+    def source_key(pid):
+        """Identity of an agent process; unknown processes share one window."""
+        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+            return f"pid:{pid}"
+        return UNKNOWN_SOURCE
+
+    def _window(self, source):
+        """Window for a process: its own, the spare one, or a new one."""
+        window = self.by_source.get(source)
+        if window is not None or source in self.dismissed:
+            return window
+        for free in self.windows:
+            if not free.claimed and not free.closed:
+                return self._claim(free, source)
+        return self._add(source)
+
+    def _next_cascade(self):
+        """Lowest free slot in the corner cascade, so windows never overlap."""
+        used = {window.cascade for window in self.windows if not window.closed}
+        step = 0
+        while step in used:
+            step += 1
+        return step
+
+    def _claim(self, window, source):
+        window.source = source
+        window.source_label = self.labels.get(source, "")
+        window.claimed = True
+        self.by_source[source] = window
+        self._refresh_headers()
+        return window
+
+    def _add(self, source):
+        window = self._factory(source, self._next_cascade())
+        window.source = source
+        window.source_label = self.labels.get(source, "")
+        window.claimed = bool(source)
+        self.windows.append(window)
+        if source:
+            self.by_source[source] = window
+        self._refresh_headers()
+        return window
+
+    def _refresh_headers(self):
+        for window in self.windows:
+            if not window.closed:
+                window._update_header()
+
+    def _refresh_token_labels(self, changed):
+        # Token totals follow the project, so a second window on the same
+        # project shows the same running figure.
+        for window in self.windows:
+            if window is not changed and not window.closed:
+                window._update_token_label()
+
+    def window_closed(self, window):
+        """Close one process's window; the app quits when none are left."""
+        if self.quitting:
+            return
+        self.dismissed.add(window.source)
+        if window in self.windows:
+            self.windows.remove(window)
+        for source, other in list(self.by_source.items()):
+            if other is window:
+                del self.by_source[source]
+        self.save(window.last_project, window.last_file, window.last_path)
+        if not self.windows:
+            self.close()
+            return
+        # A window that is on its own again stops naming its process.
+        self._refresh_headers()
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        self.quitting = True
+        for window in list(self.windows):
+            window.close()
+        self.windows.clear()
+        self.by_source.clear()
+        self.save(self.last_project, self.last_file, self.last_path)
+        if self.root is not None:
+            try:
+                # A cancelled poll stops Tk calling back into a dead app.
+                self.root.after_cancel(self._poll_job)
+                self.root.destroy()
+            except tk.TclError:
+                pass
+
+    @staticmethod
+    def _request_id(event):
+        kind = event[0]
+        if kind in ("start", "update", "end"):
+            return str(event[1]).split(":", 1)[0]
+        if kind in ("prompt_start", "prompt_end", "tokens", "token_estimate"):
+            return event[1]
+        return None
+
+    def _source(self, request_id, pid, process):
+        source = self.source_key(pid)
+        self.sources[request_id] = source
+        if process:
+            self.labels[source] = process
+        window = self._window(source)
+        if window is not None and process and window.source_label != process:
+            # A window opened before its process name was known learns it here.
+            window.source_label = process
+            window._update_header()
+        return window
+
+    def _event(self, event):
+        if not event or self.closed:
+            return
+        if event[0] == "source":
+            self._source(event[1], event[2],
+                         event[3] if len(event) > 3 else "")
+            return
+        request_id = self._request_id(event)
+        if request_id is None:
+            return
+        source = self.sources.get(request_id, UNKNOWN_SOURCE)
+        window = self._window(source)
+        if window is None or window.closed:
+            return
+        window._event(event)
+        if event[0] in TOKEN_EVENTS:
+            self._refresh_token_labels(window)
+
+    def _poll(self):
+        if self.closed:
+            return
+        try:
+            while True:
+                self._event(self.queue.get_nowait())
+        except queue.Empty:
+            pass
+        except Exception:
+            pass
+        try:
+            self._poll_job = self.root.after(50, self._poll)
         except tk.TclError:
             pass
 
@@ -1471,7 +1753,7 @@ def main():
         user32.SetProcessDPIAware()
     try:
         root = tk.Tk()
-        LiveCodeViewer(root, server)
+        LiveCodeApp(root, server)
         root.mainloop()
     except tk.TclError:
         pass

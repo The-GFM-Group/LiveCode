@@ -4,7 +4,8 @@ LiveCode is a small Windows 11 desktop app for streamed coding-tool activity. It
 an orange, Cline-style old/new diff without taking keyboard focus from the coding app.
 It does not stay on top: click another application to bring that app to the front.
 The app opens when launched and stays open after a prompt; a new prompt starts a new
-diff session. Closing the window exits the app normally.
+diff session. Every coding agent running at the same time gets its own window, showing
+only that agent's edits. Closing the window exits the app normally.
 
 ## Requirements
 
@@ -63,7 +64,9 @@ history is saved in `%LOCALAPPDATA%\Melior Industries\LiveCode\tokens.json`;
 The window uses a Windows 11 title bar with minimize, maximize/restore, and close
 buttons. Drag its title bar to move it; double-click the title bar to maximize or
 restore it. The window title is always `LiveCode`; the header shows the actual
-project folder followed by the filename, such as `ProjectName/.../folder/main.js` (`...` only when folders are left out). Empty tool
+project folder followed by the filename, such as `ProjectName/.../folder/main.js` (`...` only when folders are left out). With two or
+more windows open, each header starts with the name of the agent it belongs to, such
+as `opencode · ProjectName/src/main.js`. Empty tool
 path updates keep the last filename visible. Mouse-wheel scrolling stays
 synchronized between Original and Modified, and Shift+wheel scrolls long lines
 horizontally without scrollbars. Both panes are shown at the same time and each gutter
@@ -74,12 +77,30 @@ using the edited file paths, and are saved across viewer restarts. A request wit
 a file path stays unassigned until a path arrives. Estimates are prefixed with `~`;
 exact API usage replaces the estimate for that request.
 
+## Multiple agents at once
+
+Each coding agent process that sends requests through the relay gets its own window
+with its own diff, header, and token line. The window for a process appears when that
+process sends its first prompt; a second or third agent appears cascaded up and left
+from the usual corner position, so all of them are visible at once. Windows for
+different processes never mix: an agent's edits only ever appear in its own window.
+
+Closing a window closes it for that process only. That agent's later prompts do not
+reopen a window; the other agents keep their windows and keep working. Closing the
+last window quits LiveCode. Restarting LiveCode starts fresh: every agent that sends a
+prompt then gets a window again.
+
+Token totals are shared per project, not per window: two agents editing the same
+repository show the same combined total, and each window shows the total of the
+project its own last edit belonged to.
+
 ## Agent compatibility
 
 Process detection controls the viewer's lifetime; it does **not** make every AI
 agent automatically compatible with the diff stream. The relay currently understands
 OpenAI-style streamed tool calls for `write`, `edit`, and `apply_patch` passing through
-`127.0.0.1:8081`.
+`127.0.0.1:8081`. Each agent process that sends such requests gets its own window
+(see "Multiple agents at once" above).
 
 To use another agent, configure it to send compatible events through that relay, or
 add an adapter for its API. Agents that edit files directly need a separate file-watch

@@ -1,6 +1,8 @@
 import http.client
 import json
+import os
 import queue
+import socket
 import threading
 import time
 import unittest
@@ -199,6 +201,48 @@ class UsageTests(unittest.TestCase):
         ])
 
 
+class ProcessIdentityTests(unittest.TestCase):
+    """Each request carries the coding-agent process that opened its socket."""
+
+    def test_parser_announces_its_process_first(self):
+        events = queue.Queue()
+        parser = relay.SSEParser(events, "request-pid", pid=4321,
+                                 process="opencode.exe")
+        parser.feed(sse({"content": "ab"}))
+        parser.close()
+        self.assertEqual(events.queue[0],
+                         ("source", "request-pid", 4321, "opencode.exe"))
+        self.assertEqual(events.queue[1], ("prompt_start", "request-pid"))
+
+    def test_parser_without_a_process_says_nothing_about_identity(self):
+        events = queue.Queue()
+        parser = relay.SSEParser(events, "request-nopid")
+        parser.feed(sse({"content": "ab"}))
+        parser.close()
+        self.assertNotIn("source", [event[0] for event in events.queue])
+        self.assertEqual(events.queue[0], ("prompt_start", "request-nopid"))
+
+    def test_a_real_connection_reports_the_owning_process(self):
+        if os.name != "nt":
+            self.skipTest("the pid table is a Windows feature")
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        client = socket.create_connection(server.getsockname())
+        try:
+            pid, name = relay.client_process(client.getsockname())
+            self.assertEqual(pid, os.getpid())
+            self.assertTrue(name.lower().endswith(".exe"))
+            self.assertEqual(relay.process_name(pid), name)
+        finally:
+            client.close()
+            server.close()
+
+    def test_an_unusable_address_has_no_process(self):
+        self.assertEqual(relay.client_process(None), (None, ""))
+        self.assertEqual(relay.client_process(("127.0.0.1", 0)), (None, ""))
+
+
 class RelayTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -254,6 +298,18 @@ class RelayTests(unittest.TestCase):
                 continue
             result.append(event)
         return result
+
+    def test_a_proxied_request_names_the_process_behind_it(self):
+        status, _, _ = self.request("write")
+        self.assertEqual(status, 200)
+        events = self.collect_events()
+        sources = [event for event in events if event[0] == "source"]
+        self.assertEqual(len(sources), 1)
+        # The client here is this test process itself.
+        self.assertEqual(sources[0][2], os.getpid())
+        self.assertTrue(sources[0][3].lower().endswith(".exe"))
+        # Identity arrives first so every later event can be routed to a window.
+        self.assertEqual(events[0][0], "source")
 
     def test_write_stream_bytes_and_events(self):
         status, headers, body = self.request("write")

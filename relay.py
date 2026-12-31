@@ -1,3 +1,4 @@
+import ctypes
 import http.client
 import json
 import os
@@ -8,10 +9,123 @@ import subprocess
 import threading
 import time
 import uuid
+from ctypes import wintypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 from partial_json import extract_string
+
+# The viewer shows one window per coding-agent process, so every request needs
+# the process behind its socket.  Windows publishes that mapping for TCP endpoints.
+AF_INET = 2
+TCP_TABLE_OWNER_PID_ALL = 5
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+TCP_REFRESH_SECONDS = 0.25
+# Handled once at import: a truncated HANDLE return value would break lookups.
+if os.name == "nt":
+    _IPHLPAPI = ctypes.windll.iphlpapi
+    _KERNEL32 = ctypes.windll.kernel32
+    _IPHLPAPI.GetExtendedTcpTable.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(wintypes.ULONG), wintypes.BOOL,
+        wintypes.DWORD, wintypes.DWORD, wintypes.DWORD]
+    _IPHLPAPI.GetExtendedTcpTable.restype = wintypes.DWORD
+    _KERNEL32.OpenProcess.argtypes = [
+        wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _KERNEL32.OpenProcess.restype = wintypes.HANDLE
+    _KERNEL32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD)]
+    _KERNEL32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    _KERNEL32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _KERNEL32.CloseHandle.restype = wintypes.BOOL
+
+
+class MibTcpRowOwnerPid(ctypes.Structure):
+    _fields_ = [
+        ("state", wintypes.DWORD),
+        ("local_addr", wintypes.DWORD),
+        ("local_port", wintypes.DWORD),
+        ("remote_addr", wintypes.DWORD),
+        ("remote_port", wintypes.DWORD),
+        ("owning_pid", wintypes.DWORD),
+    ]
+
+
+_tcp_rows = {}
+_tcp_refreshed = 0.0
+_tcp_lock = threading.Lock()
+_process_names = {}
+
+
+def tcp_owner_ports(refresh=False):
+    """Map local IPv4 ports to owning pids; the table is cached briefly."""
+    global _tcp_rows, _tcp_refreshed
+    if os.name != "nt":
+        return {}
+    now = time.monotonic()
+    with _tcp_lock:
+        if _tcp_rows and not refresh and now - _tcp_refreshed < TCP_REFRESH_SECONDS:
+            return _tcp_rows
+        rows = {}
+        size = wintypes.ULONG(0)
+        _IPHLPAPI.GetExtendedTcpTable(
+            None, ctypes.byref(size), False, AF_INET,
+            TCP_TABLE_OWNER_PID_ALL, 0)
+        if size.value:
+            buffer = ctypes.create_string_buffer(size.value)
+            code = _IPHLPAPI.GetExtendedTcpTable(
+                buffer, ctypes.byref(size), False, AF_INET,
+                TCP_TABLE_OWNER_PID_ALL, 0)
+            if code == 0:
+                raw = buffer.raw
+                row = MibTcpRowOwnerPid()
+                stride = ctypes.sizeof(row)
+                for index in range(int.from_bytes(raw[:4], "little")):
+                    start = 4 + index * stride
+                    ctypes.memmove(
+                        ctypes.byref(row), raw[start:start + stride], stride)
+                    rows[socket.ntohs(row.local_port & 0xFFFF)] = row.owning_pid
+        if rows:
+            _tcp_rows = rows
+            _tcp_refreshed = now
+        return _tcp_rows
+
+
+def process_name(pid):
+    """Executable name of a process, cached; "" when it cannot be opened."""
+    if os.name != "nt" or not isinstance(pid, int) or pid <= 0:
+        return ""
+    cached = _process_names.get(pid)
+    if cached is not None:
+        return cached
+    name = ""
+    handle = _KERNEL32.OpenProcess(
+        PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if handle:
+        try:
+            size = wintypes.DWORD(32768)
+            buffer = ctypes.create_unicode_buffer(size.value)
+            if _KERNEL32.QueryFullProcessImageNameW(
+                    handle, 0, buffer, ctypes.byref(size)):
+                name = os.path.basename(buffer.value)
+        except (OSError, ValueError):
+            name = ""
+        finally:
+            _KERNEL32.CloseHandle(handle)
+    _process_names[pid] = name
+    return name
+
+
+def client_process(client_address):
+    """Return (pid, executable) for the agent that opened this connection."""
+    if os.name != "nt" or not client_address:
+        return None, ""
+    port = client_address[1]
+    for refresh in (False, True):
+        pid = tcp_owner_ports(refresh=refresh).get(port)
+        if pid:
+            return pid, process_name(pid)
+    return None, ""
 
 
 def extract_path(args):
@@ -128,7 +242,8 @@ EVENT_QUEUE = event_queue
 
 
 class SSEParser:
-    def __init__(self, events, request_id, prompt_text=""):
+    def __init__(self, events, request_id, prompt_text="", pid=None,
+                 process=""):
         self.events = events
         self.request_id = request_id
         self.calls = {}
@@ -140,6 +255,12 @@ class SSEParser:
         self.prompt_tokens = estimate_tokens(prompt_text)
         self.exact_tokens = None
         self.thread = threading.Thread(target=self._run, daemon=True)
+        # Which coding-agent process this session belongs to: the viewer keeps a
+        # separate window per process and routes every later event with it.  A
+        # connection whose process is unknown needs no event - those requests
+        # already share the viewer's one unidentified window.
+        if pid:
+            self.events.put(("source", request_id, pid, process))
         # A chat completion request is one prompt/session for the viewer.
         self.events.put(("prompt_start", request_id))
         if self.prompt_tokens:
@@ -425,7 +546,9 @@ class RelayHandler(BaseHTTPRequestHandler):
             if is_chat:
                 # Start the session before reading the body or contacting the
                 # upstream so every exit path has a matching prompt_end event.
-                parser = SSEParser(self.server.event_queue, uuid.uuid4().hex)
+                pid, process = client_process(self.client_address)
+                parser = SSEParser(self.server.event_queue, uuid.uuid4().hex,
+                                   pid=pid, process=process)
             body = self._request_body()
             if parser is not None:
                 # Inspect a copy for the estimate; the original bytes are still

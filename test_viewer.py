@@ -1,10 +1,11 @@
 import json
 import os
+import queue
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
-import json
 import relay
 import viewer
 
@@ -449,6 +450,158 @@ class DiffRenderingTests(unittest.TestCase):
                  for row in live.old_pane.rows],
                 [("old", "new", 3, 3, "replace")])
             self.assertEqual(live.new_pane.rows, live.old_pane.rows)
+
+
+class FakeWindow:
+    """One viewer window, recording what the app routes to it."""
+
+    def __init__(self, source, cascade):
+        self.source = source
+        self.cascade = cascade
+        self.source_label = ""
+        self.claimed = False
+        self.closed = False
+        self.host = None
+        self.events = []
+        self.headers = 0
+        self.token_labels = 0
+        self.last_project = ""
+        self.last_file = ""
+        self.last_path = ""
+
+    def _event(self, event):
+        self.events.append(event)
+
+    def _update_header(self):
+        self.headers += 1
+
+    def _update_token_label(self):
+        self.token_labels += 1
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        if self.host is not None:
+            self.host.window_closed(self)
+
+
+def make_app(test):
+    """App with fake windows and a throwaway settings file."""
+    folder = tempfile.TemporaryDirectory()
+    test.addCleanup(folder.cleanup)
+    made = {}
+    windows = []
+
+    def make(source, cascade):
+        window = FakeWindow(source, cascade)
+        window.host = made.get("app")
+        windows.append(window)
+        return window
+
+    app = viewer.LiveCodeApp(
+        None, SimpleNamespace(event_queue=queue.Queue()),
+        token_store=Path(folder.name) / "tokens.json", window_factory=make)
+    made["app"] = app
+    for window in windows:
+        window.host = app
+    return app, windows
+
+
+class MultiWindowTests(unittest.TestCase):
+    def test_the_first_agent_claims_the_window_the_app_opened(self):
+        app, windows = make_app(self)
+        self.assertEqual(len(windows), 1)
+        self.assertFalse(windows[0].claimed)
+        app._event(("source", "one", 111, "opencode.exe"))
+        self.assertEqual(len(windows), 1)
+        self.assertEqual(app.windows[0].source, "pid:111")
+        self.assertEqual(app.windows[0].source_label, "opencode.exe")
+        self.assertTrue(app.windows[0].claimed)
+
+    def test_each_process_gets_its_own_window(self):
+        app, windows = make_app(self)
+        app._event(("source", "one", 111, "opencode.exe"))
+        app._event(("source", "two", 222, "codex.exe"))
+        self.assertEqual([window.source for window in app.windows],
+                         ["pid:111", "pid:222"])
+        # Extra windows step away from the corner so all of them stay visible.
+        self.assertEqual([window.cascade for window in app.windows], [0, 1])
+        app._event(("start", "one:0", "edit"))
+        app._event(("update", "two:0", r"C:\project\main.js", "", "a = 1"))
+        self.assertEqual(app.windows[0].events, [("start", "one:0", "edit")])
+        self.assertEqual(
+            app.windows[1].events,
+            [("update", "two:0", r"C:\project\main.js", "", "a = 1")])
+
+    def test_requests_without_a_process_share_one_window(self):
+        app, windows = make_app(self)
+        app._event(("prompt_start", "one"))
+        app._event(("prompt_start", "two"))
+        self.assertEqual(len(windows), 1)
+        self.assertEqual(app.windows[0].source, viewer.UNKNOWN_SOURCE)
+        self.assertEqual(app.windows[0].events,
+                         [("prompt_start", "one"), ("prompt_start", "two")])
+        # A process identified later still gets a window of its own.
+        app._event(("source", "three", 333, "opencode.exe"))
+        self.assertEqual(len(app.windows), 2)
+
+    def test_a_closed_window_stays_closed_for_that_process(self):
+        app, windows = make_app(self)
+        app._event(("source", "one", 111, "opencode.exe"))
+        app._event(("source", "two", 222, "codex.exe"))
+        first = app.windows[0]
+        first.close()
+        self.assertNotIn(first, app.windows)
+        app._event(("start", "one:0", "edit"))
+        self.assertEqual(first.events, [])
+        self.assertEqual(len(app.windows), 1)
+        # The other agent keeps its window and its diffs.
+        app._event(("start", "two:0", "write"))
+        self.assertEqual(app.windows[0].events, [("start", "two:0", "write")])
+
+    def test_closing_the_last_window_quits_the_app(self):
+        app, windows = make_app(self)
+        app._event(("source", "one", 111, "opencode.exe"))
+        app.windows[0].close()
+        self.assertTrue(app.closed)
+        self.assertEqual(app.windows, [])
+
+    def test_token_events_refresh_the_other_windows(self):
+        app, windows = make_app(self)
+        app._event(("source", "one", 111, "opencode.exe"))
+        app._event(("source", "two", 222, "codex.exe"))
+        first, second = app.windows
+        app._event(("tokens", "one", 42))
+        self.assertEqual(second.token_labels, 1)
+        self.assertIn(("tokens", "one", 42), first.events)
+        # Streaming and lifecycle events change no totals.
+        app._event(("update", "one:0", r"C:\project\main.js", "", "a = 1"))
+        app._event(("prompt_end", "one"))
+        self.assertEqual(second.token_labels, 1)
+
+    def test_the_app_keeps_one_last_file_for_every_window(self):
+        app, windows = make_app(self)
+        app.save(r"C:\project", "main.js", r"C:\project\main.js")
+        app.windows[0].close()
+        saved = json.loads(app.token_store.read_text(encoding="utf-8"))
+        self.assertEqual(saved["last_project"], r"C:\project")
+        self.assertEqual(saved["last_file"], "main.js")
+
+    def test_headers_name_the_process_once_two_windows_are_open(self):
+        live = bare_viewer()
+        live._set_file(r"C:\project\main.js")
+        self.assertEqual(live.file_text.get(), header("project", "main.js"))
+        live.source_label = "opencode.exe"
+        # One window needs no label; two windows say which agent each shows.
+        live.host = SimpleNamespace(windows=[live])
+        live._update_header()
+        self.assertEqual(live.file_text.get(), header("project", "main.js"))
+        live.host.windows.append(FakeWindow("pid:222", 1))
+        live._update_header()
+        self.assertEqual(
+            live.file_text.get(), f"opencode \u00b7 {header('project', 'main.js')}")
+        self.assertEqual(live.window.title_value, "LiveCode")
 
 
 if __name__ == "__main__":
