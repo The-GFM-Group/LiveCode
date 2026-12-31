@@ -56,15 +56,19 @@ py -3.13 launcher.py --setup     # setup only
 ```
 
 The viewer listens on `127.0.0.1:8081` by default. `LIVECODE_PORT` and
-`LIVECODE_UPSTREAM` can override the relay settings; see `SPEC.md`.
+`LIVECODE_UPSTREAM` can override the relay settings; see `SPEC.md`. Project token
+history is saved in `%LOCALAPPDATA%\Melior Industries\LiveCode\tokens.json`;
+`LIVECODE_TOKEN_STORE` can override that file location.
 
 The window uses a Windows 11 title bar with minimize, maximize/restore, and close
 buttons. Drag its title bar to move it; double-click the title bar to maximize or
-restore it. The window title is always `LiveCode`; the header shows the project
-name followed by the filename, such as `LiveCode / main.js`. Mouse-wheel scrolling
-stays synchronized between Original and Modified, and Shift+wheel scrolls long
-lines horizontally without scrollbars. The token count covers the entire viewer
-session and remains accumulated across prompts. Estimates are prefixed with `~`;
+restore it. The window title is always `LiveCode`; the header shows the actual
+project folder followed by the filename, such as `LiveCode / main.js`. Empty tool
+path updates keep the last filename visible. Mouse-wheel scrolling stays
+synchronized between Original and Modified, and Shift+wheel scrolls long lines
+horizontally without scrollbars. Token totals are kept separately for each project,
+using the edited file paths, and are saved across viewer restarts. A request without
+a file path stays unassigned until a path arrives. Estimates are prefixed with `~`;
 exact API usage replaces the estimate for that request.
 
 ## Agent compatibility

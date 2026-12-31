@@ -3,6 +3,7 @@ from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
 import difflib
+import json
 import math
 import os
 import queue
@@ -170,20 +171,65 @@ def file_name(path):
     return path.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1] or path
 
 
-def summarize_token_usage(tokens, token_estimates, exact_tokens):
-    """Return cumulative usage as ``(total, has_estimate)`` for all requests."""
-    request_ids = set(tokens) | set(token_estimates) | set(exact_tokens)
-    if not request_ids:
-        return None
-    total = 0
-    has_estimate = False
-    for request_id in request_ids:
-        if request_id in exact_tokens:
-            total += tokens.get(request_id, 0)
-        elif request_id in token_estimates:
-            total += token_estimates[request_id]
-            has_estimate = True
-    return total, has_estimate
+PROJECT_MARKERS = (
+    ".git", ".hg", ".svn", "package.json", "pyproject.toml", "setup.py",
+    "Cargo.toml", "go.mod", "pom.xml", "build.gradle", "settings.gradle",
+)
+
+
+def normalize_path(path):
+    """Return a stable absolute path without changing its display casing."""
+    if not isinstance(path, str) or not path.strip():
+        return ""
+    value = path.strip()
+    try:
+        return os.path.normpath(os.path.abspath(os.path.expanduser(value)))
+    except (OSError, ValueError):
+        return os.path.normpath(value)
+
+
+def project_root(path):
+    """Find the nearest project marker, or use the file's parent directory.
+
+    Tool calls usually provide absolute paths. Looking for a repository or
+    project file avoids putting every file below the user's home directory in
+    one bucket. The parent-directory fallback also works for newly created
+    files whose project markers have not been saved yet.
+    """
+    normalized = normalize_path(path)
+    if not normalized:
+        return ""
+    parent = os.path.dirname(normalized)
+    if not parent or parent == normalized:
+        return normalized
+    current = parent
+    while True:
+        if any(os.path.exists(os.path.join(current, marker))
+               for marker in PROJECT_MARKERS):
+            return current
+        next_parent = os.path.dirname(current)
+        if next_parent == current:
+            break
+        current = next_parent
+    return parent
+
+
+def project_name(root):
+    """Return the folder name used in the header for a project root."""
+    if not root:
+        return "LiveCode"
+    normalized = root.replace("\\", "/").rstrip("/")
+    return normalized.rsplit("/", 1)[-1] or normalized or "LiveCode"
+
+
+def token_store_path():
+    """Keep token history in per-user application data, not in a project."""
+    override = os.environ.get("LIVECODE_TOKEN_STORE")
+    if override:
+        return Path(override).expanduser()
+    local = os.environ.get("LOCALAPPDATA")
+    base = Path(local) if local else Path.home() / "AppData" / "Local"
+    return base / "Melior Industries" / "LiveCode" / "tokens.json"
 
 
 def language_for_path(path):
@@ -395,26 +441,41 @@ class DiffPane:
 
 
 class LiveCodeViewer:
-    def __init__(self, root, server):
+    def __init__(self, root, server, token_store=None):
         self.root = root
         self.server = server
         self.queue = server.event_queue
         self.states = {}
         self.current = None
         self.session_request = None
+        self.session_project = ""
         self.prompt_active = False
         self.closed = False
         self._syncing_scroll = False
-        self.file_text = tk.StringVar(value="LiveCode")
+        self.token_store = (Path(token_store) if token_store is not None
+                            else token_store_path())
+        stored = self._read_token_store()
+        self.token_requests = self._load_token_requests(stored.get("requests"))
+        self.request_projects = {
+            request_id: record["project"]
+            for request_id, record in self.token_requests.items()
+            if record.get("project")
+        }
+        self.last_project = stored.get("last_project", "")
+        self.last_file = stored.get("last_file", "")
+        if not isinstance(self.last_project, str):
+            self.last_project = ""
+        if not isinstance(self.last_file, str):
+            self.last_file = ""
+        self.current_project = self.last_project
+        self.current_file = self.last_file
+        self.file_text = tk.StringVar(value=self._header_text())
         self.title_text = tk.StringVar(value="LiveCode")
         self.added_text = tk.StringVar(value="+0")
         self.removed_text = tk.StringVar(value="-0")
         self.tool_text = tk.StringVar(value="IDLE")
         self.status_text = tk.StringVar(value="READY")
         self.token_text = tk.StringVar(value="Tokens: —")
-        self.tokens = {}
-        self.token_estimates = {}
-        self.exact_tokens = set()
         self.status_dots = []
         self.status_labels = []
         self.empty_labels = []
@@ -439,6 +500,82 @@ class LiveCodeViewer:
         self.visible = False
         self._prepare()
         self.root.after(50, self._poll)
+
+    def _read_token_store(self):
+        if self.token_store is None:
+            return {}
+        try:
+            value = json.loads(self.token_store.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError, TypeError):
+            return {}
+        return value if isinstance(value, dict) else {}
+
+    @staticmethod
+    def _load_token_requests(value):
+        """Load valid request records, ignoring a damaged settings file."""
+        requests = {}
+        if not isinstance(value, dict):
+            return requests
+        for request_id, record in value.items():
+            if (not isinstance(request_id, str) or not request_id
+                    or not isinstance(record, dict)):
+                continue
+            total = record.get("total")
+            if (not isinstance(total, int) or isinstance(total, bool)
+                    or total < 0):
+                continue
+            project = record.get("project", "")
+            if not isinstance(project, str):
+                project = ""
+            requests[request_id] = {
+                "project": project,
+                "total": total,
+                "exact": record.get("exact") is True,
+            }
+        return requests
+
+    def _save_token_store(self):
+        if self.token_store is None:
+            return
+        payload = {
+            "version": 1,
+            "requests": self.token_requests,
+            "last_project": self.last_project,
+            "last_file": self.last_file,
+        }
+        try:
+            self.token_store.parent.mkdir(parents=True, exist_ok=True)
+            temporary = self.token_store.with_name(self.token_store.name + ".tmp")
+            temporary.write_text(
+                json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False),
+                encoding="utf-8")
+            temporary.replace(self.token_store)
+        except (OSError, TypeError, ValueError):
+            # A read-only profile must not prevent the relay or diff window from
+            # working; the in-memory totals remain available for this session.
+            pass
+
+    def _header_text(self):
+        name = file_name(self.current_file)
+        if name:
+            return f"{project_name(self.current_project)} / {name}"
+        return project_name(self.current_project) if self.current_project else "LiveCode"
+
+    def _summary_for_project(self, project):
+        if not project:
+            return None
+        key = os.path.normcase(project)
+        records = [
+            record for record in self.token_requests.values()
+            if record.get("project")
+            and os.path.normcase(record["project"]) == key
+        ]
+        if not records:
+            return None
+        return (
+            sum(record["total"] for record in records),
+            any(not record["exact"] for record in records),
+        )
 
     def _make_window(self, title):
         window = tk.Toplevel(self.root, takefocus=0)
@@ -629,12 +766,55 @@ class LiveCodeViewer:
         finally:
             self._syncing_scroll = False
 
-    def _set_file(self, path):
-        """Show the project name followed by the filename in the header."""
-        name = file_name(path)
-        self.file_text.set(f"LiveCode / {name}" if name else "LiveCode")
+    def _update_header(self):
+        self.file_text.set(self._header_text())
         self.title_text.set("LiveCode")
         self.window.title("LiveCode")
+
+    def _associate_project(self, request_id, project):
+        """Assign a request to the project of its most recent file path."""
+        if not request_id or not project:
+            return
+        previous = self.request_projects.get(request_id, "")
+        changed = (
+            not previous
+            or os.path.normcase(previous) != os.path.normcase(project)
+        )
+        self.request_projects[request_id] = project
+        record = self.token_requests.get(request_id)
+        if record is not None and (changed or not record.get("project")):
+            record["project"] = project
+            self._save_token_store()
+        if request_id == getattr(self, "session_request", None):
+            self.session_project = project
+            self.current_project = project
+            self._update_token_label()
+
+    def _set_file(self, path):
+        """Show the actual project folder and filename, retaining empty updates."""
+        if not path:
+            self._update_header()
+            return
+        name = file_name(path)
+        if not name:
+            self._update_header()
+            return
+        root = project_root(path)
+        changed = (
+            name != self.current_file
+            or os.path.normcase(root) != os.path.normcase(self.current_project)
+        )
+        self.current_file = name
+        self.current_project = root
+        self.last_file = name
+        self.last_project = root
+        request_id = getattr(self, "session_request", None)
+        if request_id:
+            self._associate_project(request_id, root)
+        self._update_header()
+        self._update_token_label()
+        if changed:
+            self._save_token_store()
 
     def _set_status(self, text, color=MUTED, dot=ACCENT):
         self.status_text.set(text)
@@ -644,8 +824,14 @@ class LiveCodeViewer:
             status_dot.configure(fg=dot)
 
     def _update_token_label(self):
-        summary = summarize_token_usage(
-            self.tokens, self.token_estimates, self.exact_tokens)
+        # While a new request has no path yet, do not put its usage in the last
+        # project's bucket. The last project is shown again after it reopens.
+        project = (
+            self.session_project
+            if getattr(self, "session_request", None) is not None
+            else self.current_project
+        )
+        summary = self._summary_for_project(project)
         if summary is None:
             self.token_text.set("Tokens: —")
             return
@@ -654,23 +840,50 @@ class LiveCodeViewer:
         self.token_text.set(f"Tokens: {prefix}{total:,}")
 
     def _set_tokens(self, request_id, total):
-        # Keep usage for every request in this viewer session. Exact usage
-        # replaces that request's estimate rather than adding a second value.
-        self.tokens[request_id] = total
-        self.token_estimates.pop(request_id, None)
-        self.exact_tokens.add(request_id)
+        if (not isinstance(request_id, str) or not request_id
+                or not isinstance(total, int) or isinstance(total, bool)
+                or total < 0):
+            return
+        record = self.token_requests.get(request_id)
+        project = self.request_projects.get(request_id, "")
+        if not project and record is not None:
+            project = record.get("project", "")
+        if record is None or not record.get("exact"):
+            self.token_requests[request_id] = {
+                "project": project, "total": total, "exact": True,
+            }
+        else:
+            # A repeated exact event may correct the total, but a late estimate
+            # must never add to or replace exact usage.
+            record["total"] = total
+            if project:
+                record["project"] = project
+        self._save_token_store()
         self._update_token_label()
 
     def _set_token_estimate(self, request_id, total):
-        if request_id in self.exact_tokens:
+        if (not isinstance(request_id, str) or not request_id
+                or not isinstance(total, int) or isinstance(total, bool)
+                or total < 0):
             return
-        self.token_estimates[request_id] = total
+        record = self.token_requests.get(request_id)
+        if record is not None and record.get("exact"):
+            return
+        project = self.request_projects.get(request_id, "")
+        if not project and record is not None:
+            project = record.get("project", "")
+        self.token_requests[request_id] = {
+            "project": project, "total": total, "exact": False,
+        }
+        self._save_token_store()
         self._update_token_label()
 
     def _reset(self):
         self.old_pane.render([], "text")
         self.new_pane.render([], "text")
-        self._set_file("")
+        # Keep the last project/file visible until a new path arrives. Clearing
+        # it here made the filename disappear between prompts and tool calls.
+        self._update_header()
         self.added_text.set("+0")
         self.removed_text.set("-0")
         self.tool_text.set("IDLE")
@@ -906,6 +1119,7 @@ class LiveCodeViewer:
     def close(self):
         if self.closed:
             return
+        self._save_token_store()
         self.closed = True
         try:
             self.root.destroy()
@@ -918,8 +1132,14 @@ class LiveCodeViewer:
         self.session_request = request_id
         self.current = None
         self.states = {}
-        # Token usage belongs to the whole viewer session, not one prompt.
-        # Keep per-request values so later prompts add to the same total.
+        # A request is not assigned to the previous project merely because its
+        # first token event arrived before the first file path.
+        self.session_project = self.request_projects.get(request_id, "")
+        if self.session_project:
+            if (os.path.normcase(self.session_project)
+                    != os.path.normcase(self.last_project)):
+                self.current_file = ""
+            self.current_project = self.session_project
         self.prompt_active = True
         self._reset()
         self._set_status("PROMPT ACTIVE", ACCENT, ACCENT)
@@ -938,7 +1158,8 @@ class LiveCodeViewer:
             }
         state = self.states[key]
         self.tool_text.set(tool.replace("_", " ").upper())
-        self._set_file(state["path"])
+        if state["tool"] in {"write", "edit", "apply_patch"}:
+            self._set_file(state["path"])
         self._update_token_label()
         self._set_status("STREAMING", ACCENT, ACCENT)
         self._show()
@@ -960,7 +1181,10 @@ class LiveCodeViewer:
         if state is None:
             return
         if file_path:
+            path_changed = file_path != state["path"]
             state["path"] = file_path
+            if path_changed and state["tool"] in {"write", "edit", "apply_patch"}:
+                self._set_file(file_path)
         state["old"] = self._merge_text(state["old"], old_text or "")
         state["new"] = self._merge_text(state["new"], new_text or "")
         signature = (state["path"], state["old"], state["new"], state["tool"])
@@ -991,7 +1215,8 @@ class LiveCodeViewer:
         added, removed = diff_counts(rows)
         self.added_text.set(f"+{added}")
         self.removed_text.set(f"-{removed}")
-        self._set_file(path)
+        if state["tool"] in {"write", "edit", "apply_patch"}:
+            self._set_file(path)
         for empty_label in self.empty_labels:
             if rows:
                 empty_label.place_forget()

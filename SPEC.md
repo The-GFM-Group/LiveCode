@@ -75,9 +75,11 @@ mistaken for the field.
   dependency-free estimate. Send `tokens(request_id, count)` when the API provides
   exact usage (`usage.total_tokens`, falling back to `prompt_tokens +
   completion_tokens`); exact usage replaces the estimate for that request. The
-  viewer sums all requests into one session-wide total, which survives new prompts.
-  If any request is still estimated, the combined total is prefixed with `~`.
-  Request bytes remain unchanged.
+  viewer assigns each request to the project of its edited file path and sums the
+  requests separately for each project. Totals survive new prompts and viewer
+  restarts. If any request for the displayed project is still estimated, its total
+  is prefixed with `~`. A request without a file path remains unassigned until a
+  path arrives. Request bytes remain unchanged.
 - A parsing or window failure must never break or delay forwarding.
 
 ## viewer.py
@@ -92,14 +94,17 @@ mistaken for the field.
 - A rounded Windows 11-style title bar provides drag, minimize, maximize/restore, and
   close controls. The Melior Industries logo is used in the title bar and as the
   Windows application icon. The window title is always `LiveCode`; the header shows
-  the project name followed by the filename, such as `LiveCode / main.js`. The window
-  has a taskbar button and can be restored by later activity.
+  the actual project folder followed by the filename, such as `LiveCode / main.js`.
+  Empty path updates retain the last filename instead of clearing it. The window has
+  a taskbar button and can be restored by later activity.
 - Dark orange-accented theme, Consolas monospace text, aligned Original/Modified panes,
   line numbers, `+`/`-` gutters, red removed rows, green added rows, syntax highlighting,
   scrollbar-free synchronized wheel scrolling (Shift+wheel for horizontal movement),
-  filename, added/removed counts, session-wide token count, and the footer
-  `© 2027 Melior Industries`. Estimates are prefixed with `~`; exact usage replaces
-  the estimate for that request without resetting totals from earlier requests.
+  filename, added/removed counts, persistent per-project token counts, and the footer
+  `© 2027 Melior Industries`. Token history is stored in the per-user LiveCode
+  application-data directory (override with `LIVECODE_TOKEN_STORE`). Estimates are
+  prefixed with `~`; exact usage replaces the estimate for that request without
+  resetting totals from earlier requests or mixing projects.
 - Text grows as it arrives and follows the newest line. The diff is rebuilt from the
   current partial old/new text when an update arrives.
 - For `edit`, removed text is on the old pane and new text is on the new pane. Patches
@@ -116,7 +121,8 @@ mistaken for the field.
 `test_relay.py` and `test_launcher.py` use `unittest`. Relay tests start a fake
 upstream and check streamed bytes, events, errors, token usage, and partial JSON
 handling. Launcher tests use fake processes and do not start a viewer. Viewer tests
-check filename-only headers and cumulative token totals without creating a window.
+check project/file headers, filename retention, project-separated token totals, and
+persistence without creating a window.
 
 Run:
 
