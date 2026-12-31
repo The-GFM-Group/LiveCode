@@ -7,6 +7,8 @@ import json
 import math
 import os
 import queue
+import re
+import tempfile
 import threading
 import tkinter as tk
 
@@ -89,10 +91,26 @@ class DiffRow:
     kind: str = "same"
 
 
-def build_rows(old_text, new_text):
-    """Align complete/partial lines into a line-by-line old/new diff."""
+def _line_start(value):
+    """Return a safe one-based starting line for a diff snippet."""
+    if (not isinstance(value, int) or isinstance(value, bool)
+            or value < 1):
+        return 1
+    return value
+
+
+def build_rows(old_text, new_text, old_start=1, new_start=1):
+    """Align snippets and number them from their source file positions.
+
+    Edit tools normally provide only the old/new snippets, not their location in
+    the file.  ``old_start`` and ``new_start`` supply that missing information;
+    the defaults retain the snippet-relative numbering for callers without a
+    source file.
+    """
     old_lines = old_text.splitlines()
     new_lines = new_text.splitlines()
+    old_start = _line_start(old_start)
+    new_start = _line_start(new_start)
     rows = []
     matcher = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
     for operation, i1, i2, j1, j2 in matcher.get_opcodes():
@@ -100,7 +118,7 @@ def build_rows(old_text, new_text):
             for offset in range(i2 - i1):
                 rows.append(DiffRow(
                     old_lines[i1 + offset], new_lines[j1 + offset],
-                    i1 + offset + 1, j1 + offset + 1, "same"))
+                    old_start + i1 + offset, new_start + j1 + offset, "same"))
             continue
         for offset in range(max(i2 - i1, j2 - j1)):
             old_index = i1 + offset if offset < i2 - i1 else None
@@ -115,9 +133,53 @@ def build_rows(old_text, new_text):
                 kind = "insert"
             rows.append(DiffRow(
                 old_line, new_line,
-                old_index + 1 if old_index is not None else None,
-                new_index + 1 if new_index is not None else None, kind))
+                old_start + old_index if old_index is not None else None,
+                new_start + new_index if new_index is not None else None, kind))
     return rows
+
+
+def read_source(path):
+    """Read a source file without letting I/O problems stop the diff view."""
+    if not path:
+        return ""
+    try:
+        # Universal newlines make snippets with LF match files with CRLF too.
+        with open(path, "r", encoding="utf-8", errors="replace", newline=None) as source:
+            return source.read()
+    except (OSError, UnicodeError, TypeError, ValueError):
+        return ""
+
+
+def _find_line_start(source, snippet):
+    """Return the 1-based line where ``snippet`` starts, or None."""
+    if not snippet:
+        return None
+    position = source.find(snippet)
+    if position < 0:
+        return None
+    return source.count("\n", 0, position) + 1
+
+
+def source_line_starts(source, old_text, new_text):
+    """Find the source lines occupied by an edit; None when nothing matches.
+
+    Before the tool runs, ``oldString`` locates the edit.  Afterwards the file
+    contains ``newString`` instead, so that is the fallback.  Both sides of one
+    replacement start on the same source line; subsequent line numbers are
+    calculated by :func:`build_rows` from the snippet contents.
+    """
+    if not source:
+        return None
+    source = source.replace("\r\n", "\n").replace("\r", "\n")
+    old = old_text.replace("\r\n", "\n").replace("\r", "\n") if old_text else ""
+    new = new_text.replace("\r\n", "\n").replace("\r", "\n") if new_text else ""
+    old_start = _find_line_start(source, old)
+    if old_start is not None:
+        return old_start, old_start
+    new_start = _find_line_start(source, new)
+    if new_start is not None:
+        return new_start, new_start
+    return None
 
 
 def diff_counts(rows):
@@ -156,6 +218,48 @@ def patch_to_texts(patch):
     return "\n".join(old_lines), "\n".join(new_lines)
 
 
+_HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+
+def build_patch_rows(patch):
+    """Build aligned rows while retaining each unified-diff hunk's offsets."""
+    hunks = []
+    current = None
+    for line in patch.splitlines():
+        header = _HUNK_HEADER.match(line)
+        if header:
+            if current is not None:
+                hunks.append(current)
+            current = [int(header.group(1)), int(header.group(2)), [], []]
+            continue
+        if line.startswith(("--- ", "+++ ", "diff ", "index ")):
+            continue
+        if current is None or line.startswith("\\"):
+            continue
+        if line.startswith("-"):
+            current[2].append(line[1:])
+        elif line.startswith("+"):
+            current[3].append(line[1:])
+        elif line.startswith(" "):
+            current[2].append(line[1:])
+            current[3].append(line[1:])
+        elif not line:
+            # Some producers emit an empty context line without its prefix.
+            current[2].append("")
+            current[3].append("")
+    if current is not None:
+        hunks.append(current)
+    if not hunks:
+        old_text, new_text = patch_to_texts(patch)
+        return build_rows(old_text, new_text)
+    rows = []
+    for old_start, new_start, old_lines, new_lines in hunks:
+        rows.extend(build_rows(
+            "\n".join(old_lines), "\n".join(new_lines),
+            old_start, new_start))
+    return rows
+
+
 def patch_path(patch):
     for line in patch.splitlines():
         if line.startswith("+++ "):
@@ -188,6 +292,13 @@ def normalize_path(path):
         return os.path.normpath(value)
 
 
+def is_scratch(path):
+    """True for throwaway files the AI writes to the system Temp folder."""
+    temp = os.path.normcase(os.path.realpath(tempfile.gettempdir()))
+    full = os.path.normcase(os.path.realpath(normalize_path(path)))
+    return bool(path) and full.startswith(temp + os.sep)
+
+
 def project_root(path):
     """Find the nearest project marker, or use the file's parent directory.
 
@@ -211,6 +322,11 @@ def project_root(path):
         if next_parent == current:
             break
         current = next_parent
+    parts = parent.split(os.sep)
+    for index, part in enumerate(parts[:-1]):
+        if part.lower() in ("projects", "desktop", "documents"):
+            if parts[index + 1].lower() != "projects":
+                return os.sep.join(parts[:index + 2])
     return parent
 
 
@@ -467,6 +583,11 @@ class LiveCodeViewer:
             self.last_project = ""
         if not isinstance(self.last_file, str):
             self.last_file = ""
+        self.last_path = stored.get("last_path", "")
+        if (not isinstance(self.last_path, str) or not self.last_path
+                or is_scratch(self.last_path)):
+            self.last_path = self.last_project = self.last_file = ""
+        self.current_path = self.last_path
         self.current_project = self.last_project
         self.current_file = self.last_file
         self.file_text = tk.StringVar(value=self._header_text())
@@ -542,6 +663,7 @@ class LiveCodeViewer:
             "requests": self.token_requests,
             "last_project": self.last_project,
             "last_file": self.last_file,
+            "last_path": self.last_path,
         }
         try:
             self.token_store.parent.mkdir(parents=True, exist_ok=True)
@@ -556,10 +678,20 @@ class LiveCodeViewer:
             pass
 
     def _header_text(self):
+        """Project/folder/file, with "..." standing for any folders in between."""
         name = file_name(self.current_file)
+        if not self.current_project:
+            return name or "LiveCode"
+        parts = [project_name(self.current_project)]
         if name:
-            return f"{project_name(self.current_project)} / {name}"
-        return project_name(self.current_project) if self.current_project else "LiveCode"
+            folder = os.path.dirname(self.current_path)
+            if folder and os.path.normcase(folder) != os.path.normcase(self.current_project):
+                if (os.path.normcase(os.path.dirname(folder))
+                        != os.path.normcase(self.current_project)):
+                    parts.append("...")
+                parts.append(os.path.basename(folder))
+            parts.append(name)
+        return "/".join(parts)
 
     def _summary_for_project(self, project):
         if not project:
@@ -800,11 +932,14 @@ class LiveCodeViewer:
             self._update_header()
             return
         root = project_root(path)
+        full = normalize_path(path)
         changed = (
+            full != getattr(self, "current_path", "") or
             name != self.current_file
             or os.path.normcase(root) != os.path.normcase(self.current_project)
         )
         self.current_file = name
+        self.current_path = self.last_path = full
         self.current_project = root
         self.last_file = name
         self.last_project = root
@@ -1154,7 +1289,8 @@ class LiveCodeViewer:
             self.current = key
             self.states[key] = {
                 "tool": tool, "path": "", "old": "", "new": "",
-                "signature": None,
+                "signature": None, "source": "", "source_path": "",
+                "streaming": True,
             }
         state = self.states[key]
         self.tool_text.set(tool.replace("_", " ").upper())
@@ -1180,9 +1316,15 @@ class LiveCodeViewer:
         state = self.states.get(key)
         if state is None:
             return
+        # The path streams in pieces; judge it once the code starts arriving.
+        if not (old_text or new_text) or is_scratch(file_path or state["path"]):
+            return
         if file_path:
             path_changed = file_path != state["path"]
             state["path"] = file_path
+            if path_changed:
+                state["source"] = ""
+                state["source_path"] = ""
             if path_changed and state["tool"] in {"write", "edit", "apply_patch"}:
                 self._set_file(file_path)
         state["old"] = self._merge_text(state["old"], old_text or "")
@@ -1192,6 +1334,28 @@ class LiveCodeViewer:
             state["signature"] = signature
             self._render_current()
         self._set_status("STREAMING", ACCENT, ACCENT)
+
+    def _source_starts(self, state, old_text, new_text):
+        """Locate an edit in the file it changes, numbering from line 1.
+
+        The snapshot is cached for the lifetime of one tool call.  When the
+        cached text no longer contains the snippet - the file moved on since it
+        was read - the file is re-read once and the cache is refreshed.
+        """
+        path = state["path"]
+        source = ""
+        if state.get("source_path") == path:
+            source = state.get("source", "")
+        else:
+            state["source_path"] = path
+            source = read_source(path)
+            state["source"] = source
+        starts = source_line_starts(source, old_text, new_text)
+        if starts is None and not state.get("streaming", False):
+            source = read_source(path)
+            state["source"] = source
+            starts = source_line_starts(source, old_text, new_text)
+        return starts or (1, 1)
 
     def _render_current(self):
         state = self.states.get(self.current)
@@ -1203,8 +1367,13 @@ class LiveCodeViewer:
         if state["tool"] == "apply_patch":
             path = path or patch_path(new_text)
             state["path"] = path
-            old_text, new_text = patch_to_texts(new_text)
-        rows = build_rows(old_text, new_text)
+            rows = build_patch_rows(new_text)
+        else:
+            old_start = new_start = 1
+            if state["tool"] == "edit":
+                old_start, new_start = self._source_starts(
+                    state, old_text, new_text)
+            rows = build_rows(old_text, new_text, old_start, new_start)
         language = language_for_path(path)
         self._syncing_scroll = True
         try:
@@ -1226,6 +1395,10 @@ class LiveCodeViewer:
         self._follow_end()
 
     def _end(self, key):
+        state = self.states.get(key)
+        if state is not None:
+            # The tool has run: the file on disk is now the current truth.
+            state["streaming"] = False
         if key != self.current or not self.prompt_active:
             return
         # A prompt can contain several tool calls. Keep the current diff and

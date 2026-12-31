@@ -63,10 +63,13 @@ history is saved in `%LOCALAPPDATA%\Melior Industries\LiveCode\tokens.json`;
 The window uses a Windows 11 title bar with minimize, maximize/restore, and close
 buttons. Drag its title bar to move it; double-click the title bar to maximize or
 restore it. The window title is always `LiveCode`; the header shows the actual
-project folder followed by the filename, such as `LiveCode / main.js`. Empty tool
+project folder followed by the filename, such as `ProjectName/.../folder/main.js` (`...` only when folders are left out). Empty tool
 path updates keep the last filename visible. Mouse-wheel scrolling stays
 synchronized between Original and Modified, and Shift+wheel scrolls long lines
-horizontally without scrollbars. Token totals are kept separately for each project,
+horizontally without scrollbars. Both panes are shown at the same time and each gutter
+numbers lines from the real file: an edit on line 17 appears as line 17 in Original and
+Modified, and patch hunks use the offsets written in their `@@` headers. Token totals
+are kept separately for each project,
 using the edited file paths, and are saved across viewer restarts. A request without
 a file path stays unassigned until a path arrives. Estimates are prefixed with `~`;
 exact API usage replaces the estimate for that request.
@@ -143,3 +146,5 @@ Replace `v1.0.0` with the next version. GitHub Actions will package the app as
 `dist/LiveCode.zip` and attach it to the release. You can also build the ZIP locally
 with `py -3.13 release.py`; use `gh release create v1.0.0 dist/LiveCode.zip` after
 `gh auth login` if you prefer to create the release manually.
+
+Files written to the system Temp folder are not shown.

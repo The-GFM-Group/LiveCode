@@ -1,8 +1,11 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
 
+import json
+import relay
 import viewer
 
 
@@ -25,6 +28,11 @@ class Window:
         self.title_value = value
 
 
+def header(project, name):
+    """Expected header for a file directly in a project."""
+    return f"{project}/{name}"
+
+
 def bare_viewer(token_store=None):
     live = viewer.LiveCodeViewer.__new__(viewer.LiveCodeViewer)
     live.token_store = Path(token_store) if token_store is not None else None
@@ -39,6 +47,7 @@ def bare_viewer(token_store=None):
     live.last_file = stored.get("last_file", "")
     live.current_project = live.last_project
     live.current_file = live.last_file
+    live.last_path = live.current_path = stored.get("last_path", "")
     live.session_project = ""
     live.file_text = Variable(live._header_text())
     live.title_text = Variable("LiveCode")
@@ -56,19 +65,48 @@ class ViewerDisplayTests(unittest.TestCase):
     def test_header_uses_project_folder_and_retains_filename(self):
         live = bare_viewer()
         live._set_file(r"C:\project\main.js")
-        self.assertEqual(live.file_text.get(), "project / main.js")
+        self.assertEqual(live.file_text.get(), header("project", "main.js"))
         self.assertEqual(live.title_text.get(), "LiveCode")
         self.assertEqual(live.window.title_value, "LiveCode")
 
         # Empty path fragments and new prompts must not erase the last name.
         live._set_file("")
-        self.assertEqual(live.file_text.get(), "project / main.js")
+        self.assertEqual(live.file_text.get(), header("project", "main.js"))
         live._start_session("next")
-        self.assertEqual(live.file_text.get(), "project / main.js")
+        self.assertEqual(live.file_text.get(), header("project", "main.js"))
         live._set_file(r"C:\project\site.css")
-        self.assertEqual(live.file_text.get(), "project / site.css")
+        self.assertEqual(live.file_text.get(), header("project", "site.css"))
         live._set_file("")
-        self.assertEqual(live.file_text.get(), "project / site.css")
+        self.assertEqual(live.file_text.get(), header("project", "site.css"))
+
+    def test_header_shortens_folders_between_project_and_file(self):
+        live = bare_viewer()
+        for path, expected in (
+                (r"server.py", "Airy/server.py"),
+                (r"js\app.js", "Airy/js/app.js"),
+                (r"web\js\app.js", "Airy/.../js/app.js"),
+                (r"a\b\c\d.js", "Airy/.../c/d.js")):
+            live._set_file(r"C:\Users\me\Desktop\Projects\Airy" + "\\" + path)
+            self.assertEqual(live.file_text.get(), expected)
+
+    def test_temp_folder_scripts_do_not_replace_the_project_file(self):
+        live = bare_viewer()
+        live.current = "one:0"
+        live.states = {"one:0": {"tool": "write", "path": "", "old": "", "new": ""}}
+        live._render_current = lambda: None
+        live._update("one:0", r"C:\Users\me\Desktop\Projects\Airy\js\app.js", "", "a = 1")
+        self.assertEqual(live.file_text.get(), "Airy/js/app.js")
+        scratch = os.path.join(tempfile.gettempdir(), "opencode", "airy-mobile-check.cjs")
+        live.states["one:0"] = {"tool": "write", "path": "", "old": "", "new": ""}
+        for piece in (scratch[:10], scratch[:25], scratch):
+            live._update("one:0", piece, "", "")
+        live._update("one:0", scratch, "", "throwaway")
+        self.assertEqual(live.file_text.get(), "Airy/js/app.js")
+        self.assertEqual(live.states["one:0"]["new"], "")
+
+    def test_relay_reads_either_name_for_the_file_argument(self):
+        self.assertEqual(relay.extract_path('{"path": "C:/a/b.py"}'), "C:/a/b.py")
+        self.assertEqual(relay.extract_path('{"filePath": "C:/a/c.py"}'), "C:/a/c.py")
 
     def test_project_root_uses_nearest_project_marker(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -80,7 +118,7 @@ class ViewerDisplayTests(unittest.TestCase):
             self.assertEqual(viewer.project_root(str(path)), str(root))
             live = bare_viewer()
             live._set_file(str(path))
-            self.assertEqual(live.file_text.get(), "project / main.js")
+            self.assertEqual(live.file_text.get(), "project/src/main.js")
 
     def test_tokens_total_all_requests_for_one_project(self):
         live = bare_viewer()
@@ -136,11 +174,11 @@ class ViewerDisplayTests(unittest.TestCase):
             self.assertEqual(live.token_text.get(), "Tokens: 50")
 
             reopened = bare_viewer(store)
-            self.assertEqual(reopened.file_text.get(), "project / other.js")
+            self.assertEqual(reopened.file_text.get(), header("project", "other.js"))
             reopened._update_token_label()
             self.assertEqual(reopened.token_text.get(), "Tokens: 50")
             reopened._set_file(r"C:\other\main.py")
-            self.assertEqual(reopened.file_text.get(), "other / main.py")
+            self.assertEqual(reopened.file_text.get(), header("other", "main.py"))
             self.assertEqual(reopened.token_text.get(), "Tokens: 70")
 
     def test_estimated_usage_survives_reload_until_exact_usage(self):
@@ -174,7 +212,7 @@ class ViewerDisplayTests(unittest.TestCase):
             self.assertEqual(live.token_requests["new"]["project"], "")
 
             live._set_file(r"C:\other\new.py")
-            self.assertEqual(live.file_text.get(), "other / new.py")
+            self.assertEqual(live.file_text.get(), header("other", "new.py"))
             self.assertEqual(live.token_text.get(), "Tokens: 20")
             self.assertEqual(live.token_requests["new"]["project"],
                              live.request_projects["new"])
@@ -202,10 +240,10 @@ class ViewerDisplayTests(unittest.TestCase):
             live._set_file("")
             self.assertEqual(live.file_text.get(), "project")
             live._set_file(r"C:\project\first.py")
-            self.assertEqual(live.file_text.get(), "project / first.py")
+            self.assertEqual(live.file_text.get(), header("project", "first.py"))
 
             reopened = bare_viewer(store)
-            self.assertEqual(reopened.file_text.get(), "project / first.py")
+            self.assertEqual(reopened.file_text.get(), header("project", "first.py"))
             reopened._update_token_label()
             self.assertEqual(reopened.token_text.get(), "Tokens: 10")
 
@@ -280,6 +318,137 @@ class ViewerDisplayTests(unittest.TestCase):
         self.assertEqual(live.token_text.get(), "Tokens: —")
         live._update_token_label()
         self.assertEqual(live.token_text.get(), "Tokens: —")
+
+
+class DiffRenderingTests(unittest.TestCase):
+    class FakePane:
+        def __init__(self, side):
+            self.side = side
+            self.rows = None
+            self.language = None
+
+        def render(self, rows, language):
+            self.rows = rows
+            self.language = language
+
+    def render_state(self, live, tool, path, old_text, new_text):
+        live.current = "one:0"
+        live.states = {
+            "one:0": {
+                "tool": tool, "path": str(path), "old": old_text,
+                "new": new_text, "signature": None, "source": "",
+                "source_path": "",
+            }
+        }
+        live.old_pane = self.FakePane("old")
+        live.new_pane = self.FakePane("new")
+        live.added_text = Variable()
+        live.removed_text = Variable()
+        live.source_status = "IDLE"
+        live.empty_labels = []
+        live._follow_end = lambda: None
+        live._set_file = lambda path: None
+        live._render_current()
+        return live
+
+    def test_build_rows_accepts_source_line_offsets(self):
+        rows = viewer.build_rows("a\nold\nz", "a\nnew\nz", 10, 12)
+        self.assertEqual([(row.old_number, row.new_number, row.kind)
+                          for row in rows], [
+                              (10, 12, "same"),
+                              (11, 13, "replace"),
+                              (12, 14, "same"),
+                          ])
+
+    def test_edit_line_numbers_come_from_the_file_before_the_edit(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "source.py"
+            path.write_bytes(b"one\ntwo\nold\nfour\n")
+            source = viewer.read_source(str(path))
+            self.assertEqual(viewer.source_line_starts(source, "old", "new"),
+                             (3, 3))
+
+    def test_edit_line_numbers_remain_correct_after_the_file_changes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "source.py"
+            path.write_bytes(b"one\r\ntwo\r\nnew\r\nfour\r\n")
+            source = viewer.read_source(str(path))
+            self.assertEqual(viewer.source_line_starts(source, "old", "new"),
+                             (3, 3))
+
+    def test_edit_line_numbers_report_an_unlocatable_snippet(self):
+        self.assertIsNone(viewer.source_line_starts("one\ntwo\n", "x", "y"))
+        self.assertIsNone(viewer.source_line_starts("", "old", "new"))
+
+    def test_edit_reads_the_file_again_when_the_snapshot_is_stale(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "source.py"
+            path.write_bytes(b"a\nb\nold\nd\n")
+            live = self.render_state(
+                bare_viewer(), "edit", path, "old", "new")
+            self.assertEqual([row.old_number for row in live.old_pane.rows], [3])
+            # A second tool call on the same file locates the moved snippet.
+            path.write_bytes(b"a\nb\nnew\nc\nold\nd\n")
+            live.states["two:0"] = dict(live.states["one:0"],
+                                        source="", source_path="")
+            live.current = "two:0"
+            live._render_current()
+            self.assertEqual([row.old_number for row in live.old_pane.rows], [5])
+
+    def test_pane_line_numbers_follow_multiple_hunk_offsets(self):
+        patch = (
+            "--- a/source.py\n"
+            "+++ b/source.py\n"
+            "@@ -10,2 +20,3 @@\n"
+            " context\n"
+            "-old\n"
+            "+new one\n"
+            "+new two\n"
+            "@@ -40 +50 @@\n"
+            "-second\n"
+            "+replacement\n"
+        )
+        rows = viewer.build_patch_rows(patch)
+        self.assertEqual(
+            [(row.old_number, row.new_number, row.kind) for row in rows],
+            [
+                (10, 20, "same"),
+                (11, 21, "replace"),
+                (None, 22, "insert"),
+                (40, 50, "replace"),
+            ])
+
+    def test_original_and_modified_panes_receive_actual_line_numbers(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "source.py"
+            path.write_bytes(b"one\ntwo\nold\nfour\n")
+            live = self.render_state(
+                bare_viewer(), "edit", path, "old", "new\ninserted")
+            expected = [
+                (row.old_text, row.new_text, row.old_number, row.new_number,
+                 row.kind)
+                for row in live.old_pane.rows
+            ]
+            self.assertEqual(expected, [
+                ("old", "new", 3, 3, "replace"),
+                ("", "inserted", None, 4, "insert"),
+            ])
+            self.assertEqual(live.new_pane.rows, live.old_pane.rows)
+            self.assertEqual(live.added_text.get(), "+2")
+            self.assertEqual(live.removed_text.get(), "-1")
+
+    def test_pane_line_numbers_find_the_edit_after_it_is_applied(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "source.py"
+            path.write_bytes(b"one\ntwo\nnew\nfour\n")
+            live = self.render_state(
+                bare_viewer(), "edit", path, "old", "new")
+            self.assertEqual(
+                [(row.old_text, row.new_text, row.old_number,
+                  row.new_number, row.kind)
+                 for row in live.old_pane.rows],
+                [("old", "new", 3, 3, "replace")])
+            self.assertEqual(live.new_pane.rows, live.old_pane.rows)
 
 
 if __name__ == "__main__":

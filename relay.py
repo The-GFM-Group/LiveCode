@@ -13,6 +13,11 @@ from urllib.parse import urlsplit
 
 from partial_json import extract_string
 
+
+def extract_path(args):
+    path = extract_string(args, "path")
+    return extract_string(args, "filePath") if path is None else path
+
 CODING_TOOLS = {"write", "edit", "apply_patch"}
 
 
@@ -273,18 +278,18 @@ class SSEParser:
             args = state["args"]
             key = state["key"]
             if state["name"] == "write":
-                path = extract_string(args, "filePath")
+                path = extract_path(args)
                 text = extract_string(args, "content")
                 if path is not None or text is not None:
                     self.events.put(("update", key, path or "", "", text or ""))
             elif state["name"] == "edit":
-                path = extract_string(args, "filePath")
+                path = extract_path(args)
                 old = extract_string(args, "oldString")
                 new = extract_string(args, "newString")
                 if path is not None or old is not None or new is not None:
                     self.events.put(("update", key, path or "", old or "", new or ""))
             elif state["name"] == "apply_patch":
-                path = extract_string(args, "filePath")
+                path = extract_path(args)
                 text = extract_string(args, "patchText")
                 if path is not None or text is not None:
                     self.events.put(("update", key, path or "", "", text or ""))

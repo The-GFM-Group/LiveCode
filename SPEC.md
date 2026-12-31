@@ -94,21 +94,29 @@ mistaken for the field.
 - A rounded Windows 11-style title bar provides drag, minimize, maximize/restore, and
   close controls. The Melior Industries logo is used in the title bar and as the
   Windows application icon. The window title is always `LiveCode`; the header shows
-  the actual project folder followed by the filename, such as `LiveCode / main.js`.
+  the actual project folder followed by the filename, such as `ProjectName/.../folder/main.js` (`...` only when folders are left out).
   Empty path updates retain the last filename instead of clearing it. The window has
   a taskbar button and can be restored by later activity.
 - Dark orange-accented theme, Consolas monospace text, aligned Original/Modified panes,
   line numbers, `+`/`-` gutters, red removed rows, green added rows, syntax highlighting,
   scrollbar-free synchronized wheel scrolling (Shift+wheel for horizontal movement),
   filename, added/removed counts, persistent per-project token counts, and the footer
-  `© 2027 Melior Industries`. Token history is stored in the per-user LiveCode
+  `© 2027 Melior Industries`. Both panes are visible at the same time and each numbers
+  its own side from the real source file. Token history is stored in the per-user LiveCode
   application-data directory (override with `LIVECODE_TOKEN_STORE`). Estimates are
   prefixed with `~`; exact usage replaces the estimate for that request without
   resetting totals from earlier requests or mixing projects.
 - Text grows as it arrives and follows the newest line. The diff is rebuilt from the
   current partial old/new text when an update arrives.
 - For `edit`, removed text is on the old pane and new text is on the new pane. Patches
-  are converted to old/new text for the same aligned view.
+  are rendered from their hunks for the same aligned view.
+- Line numbers come from the file, not the snippet. For `edit` the viewer reads the
+  target file once per tool call and locates `oldString` there; if the file already
+  contains `newString` (late event, or the edit was applied first) it locates that
+  instead, so a change on line 17 is numbered 17 on both panes. A cached snapshot that
+  no longer matches is refreshed once after the tool ends. Patch hunks keep their
+  `@@ -old,+new @@` offsets, and each hunk continues numbering from its own position.
+  Snippets that cannot be located, and writes of whole files, start at line 1.
 - A prompt/session lasts from `prompt_start` until the next `prompt_start`. Tool-call
   completion does not hide or clear the window; `prompt_end` only marks it complete.
   The completed diff remains visible until the next prompt begins.
@@ -136,3 +144,5 @@ py -3.13 -m unittest -v
 - Do not start `viewer.py` and leave it running during tests.
 - Keep `.livecode_config.json` and `.livecode_viewer.pid` out of Git.
 - Use the launcher rather than maintaining a second viewer restart loop.
+
+Files written to the system Temp folder are not shown.
