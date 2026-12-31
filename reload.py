@@ -11,7 +11,7 @@ ERROR_LOG = FOLDER / "reload-error.log"
 # builds the real window once, so code that would crash is never swapped in
 CHECK = ("import tkinter as tk, relay, viewer;"
          "server = relay.create_server(port=0);"
-         "viewer.LiveCodeViewer(tk.Tk(), server)")
+         "viewer.LiveCodeApp(tk.Tk(), server)")
 
 
 def snapshot(folder):
