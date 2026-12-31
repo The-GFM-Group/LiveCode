@@ -126,6 +126,7 @@ or integration approach. The viewer will not invent diffs for unsupported traffi
   `test_viewer.py` — standard-library unit tests.
 - `start-livecode.bat` / `start-livecode.vbs` — easy app launchers.
 - `release.py` and `.github/workflows/release.yml` — tagged GitHub releases.
+- `LICENSE` — the Apache License, Version 2.0, also included in the release ZIP.
 
 Local settings, PID files, reload logs, and `dist/` are intentionally excluded from Git.
 
@@ -175,4 +176,21 @@ Replace `v1.0.0` with the next version. GitHub Actions will package the app as
 with `py -3.13 release.py`; use `gh release create v1.0.0 dist/LiveCode.zip` after
 `gh auth login` if you prefer to create the release manually.
 
-Files written to the system Temp folder are not shown.
+## License
+
+LiveCode is licensed under the Apache License, Version 2.0. See
+[LICENSE](LICENSE) for the full text; it is also included in every release ZIP.
+
+    Copyright 2027 Melior Industries
+
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+
+        http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.
