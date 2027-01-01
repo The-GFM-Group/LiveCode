@@ -346,13 +346,14 @@ class DiffRenderingTests(unittest.TestCase):
             self.rows = rows
             self.language = language
 
-    def render_state(self, live, tool, path, old_text, new_text):
+    def render_state(self, live, tool, path, old_text, new_text,
+                     streaming=False):
         live.current = "one:0"
         live.states = {
             "one:0": {
                 "tool": tool, "path": str(path), "old": old_text,
                 "new": new_text, "signature": None, "source": "",
-                "source_path": "",
+                "source_path": "", "streaming": streaming,
             }
         }
         live.old_pane = self.FakePane("old")
@@ -362,6 +363,7 @@ class DiffRenderingTests(unittest.TestCase):
         live.source_status = "IDLE"
         live.empty_labels = []
         live._follow_end = lambda: None
+        live._follow_change = lambda rows: None
         live._set_file = lambda path: None
         live._render_current()
         return live
@@ -401,14 +403,18 @@ class DiffRenderingTests(unittest.TestCase):
             path.write_bytes(b"a\nb\nold\nd\n")
             live = self.render_state(
                 bare_viewer(), "edit", path, "old", "new")
-            self.assertEqual([row.old_number for row in live.old_pane.rows], [3])
+            self.assertEqual(
+                [(row.old_number, row.kind) for row in live.old_pane.rows
+                 if row.kind != "same"], [(3, "replace")])
             # A second tool call on the same file locates the moved snippet.
             path.write_bytes(b"a\nb\nnew\nc\nold\nd\n")
             live.states["two:0"] = dict(live.states["one:0"],
                                         source="", source_path="")
             live.current = "two:0"
             live._render_current()
-            self.assertEqual([row.old_number for row in live.old_pane.rows], [5])
+            self.assertEqual(
+                [(row.old_number, row.kind) for row in live.old_pane.rows
+                 if row.kind != "same"], [(5, "replace")])
 
     def test_pane_line_numbers_follow_multiple_hunk_offsets(self):
         patch = (
@@ -445,8 +451,11 @@ class DiffRenderingTests(unittest.TestCase):
                 for row in live.old_pane.rows
             ]
             self.assertEqual(expected, [
+                ("one", "one", 1, 1, "same"),
+                ("two", "two", 2, 2, "same"),
                 ("old", "new", 3, 3, "replace"),
                 ("", "inserted", None, 4, "insert"),
+                ("four", "four", 4, 5, "same"),
             ])
             self.assertEqual(live.new_pane.rows, live.old_pane.rows)
             self.assertEqual(live.added_text.get(), "+2")
@@ -462,8 +471,111 @@ class DiffRenderingTests(unittest.TestCase):
                 [(row.old_text, row.new_text, row.old_number,
                   row.new_number, row.kind)
                  for row in live.old_pane.rows],
-                [("old", "new", 3, 3, "replace")])
+                [("one", "one", 1, 1, "same"),
+                 ("two", "two", 2, 2, "same"),
+                 ("old", "new", 3, 3, "replace"),
+                 ("four", "four", 4, 4, "same")])
             self.assertEqual(live.new_pane.rows, live.old_pane.rows)
+
+    def test_region_rows_anchor_both_panes_on_the_real_file(self):
+        source = "one\ntwo\nold\nfour\nfive\nsix\nseven\n"
+        rows = viewer.build_region_rows(source, "old", "new", context=1)
+        self.assertEqual(
+            [(row.old_text, row.new_text, row.old_number, row.new_number,
+              row.kind) for row in rows],
+            [("two", "two", 2, 2, "same"),
+             ("old", "new", 3, 3, "replace"),
+             ("four", "four", 4, 4, "same")])
+
+    def test_region_rows_locate_a_pending_edit_while_streaming(self):
+        # newString has not arrived: both panes show the untouched file.
+        rows = viewer.build_region_rows("one\nold\n", "old", "",
+                                        context=0, streaming=True)
+        self.assertEqual([(row.old_text, row.new_text, row.kind)
+                          for row in rows], [("old", "old", "same")])
+        # Once the call ends, the empty new side is the finished deletion.
+        rows = viewer.build_region_rows("one\nold\n", "old", "",
+                                        context=0, streaming=False)
+        self.assertEqual([(row.old_text, row.new_text, row.kind)
+                          for row in rows], [("old", "", "delete")])
+
+    def test_region_rows_show_partial_typing_inside_the_file(self):
+        source = "def f():\n    return 1\n    # end\n"
+        rows = viewer.build_region_rows(source, "return 1", "retu",
+                                        context=0)
+        self.assertEqual(
+            [(row.old_text, row.new_text, row.old_number, row.new_number,
+              row.kind) for row in rows],
+            [("    return 1", "    retu", 2, 2, "replace")])
+
+    def test_region_rows_decline_to_guess_a_location(self):
+        self.assertIsNone(viewer.build_region_rows("", "old", "new"))
+        self.assertIsNone(viewer.build_region_rows("one\nold\n", "x", "y"))
+        # A two-character partial could match anywhere: keep the snippet.
+        self.assertIsNone(viewer.build_region_rows("a\nbc\nd\n", "bc", "bd"))
+
+    def test_both_panes_stream_the_same_file_region_at_once(self):
+        # Cline style: the panes show the real file while the arguments
+        # stream, so the Original is never typed after the Modified side.
+        with tempfile.TemporaryDirectory() as temporary:
+            source_file = Path(temporary) / "app.py"
+            source_file.write_text("head\nmid\nold_value\nend\n",
+                                   encoding="utf-8")
+            other = Path(temporary) / "util.py"
+            other.write_text("import os\n\nPATH = os.getcwd()\n",
+                             encoding="utf-8")
+            real_scratch = viewer.is_scratch
+            viewer.is_scratch = lambda path: False
+            try:
+                live = bare_viewer()
+                live.current = "one:0"
+                live.states = {"one:0": {
+                    "tool": "edit", "path": "", "old": "", "new": "",
+                    "signature": None, "source": "", "source_path": "",
+                    "streaming": True,
+                }}
+                live.old_pane = self.FakePane("old")
+                live.new_pane = self.FakePane("new")
+                live.added_text = Variable()
+                live.removed_text = Variable()
+                live.empty_labels = []
+                live._follow_change = lambda rows: None
+                # oldString arrives: both panes already show the whole file.
+                live._update("one:0", str(source_file), "old_value", "")
+                self.assertEqual(
+                    [(row.old_text, row.new_text, row.kind)
+                     for row in live.old_pane.rows],
+                    [("head", "head", "same"), ("mid", "mid", "same"),
+                     ("old_value", "old_value", "same"),
+                     ("end", "end", "same")])
+                # newString streams: typing lands inside the file, right side.
+                live._update("one:0", str(source_file), "old_value",
+                             "new_val")
+                self.assertEqual(
+                    [(row.old_text, row.new_text, row.old_number,
+                      row.new_number, row.kind)
+                     for row in live.old_pane.rows],
+                    [("head", "head", 1, 1, "same"),
+                     ("mid", "mid", 2, 2, "same"),
+                     ("old_value", "new_val", 3, 3, "replace"),
+                     ("end", "end", 4, 4, "same")])
+                self.assertEqual(live.new_pane.rows, live.old_pane.rows)
+                # The next call re-anchors on ITS file, not the last one.
+                live.states["one:1"] = {
+                    "tool": "edit", "path": "", "old": "", "new": "",
+                    "signature": None, "source": "", "source_path": "",
+                    "streaming": True,
+                }
+                live.current = "one:1"
+                live._update("one:1", str(other), "PATH = os.getcwd()",
+                             "PATH = os.environ['PWD']")
+                self.assertEqual(
+                    [row.old_text for row in live.old_pane.rows],
+                    ["import os", "", "PATH = os.getcwd()"])
+                self.assertTrue(live.file_text.get().replace("\\", "/")
+                                .endswith("util.py"))
+            finally:
+                viewer.is_scratch = real_scratch
 
 
 class FakeWindow:

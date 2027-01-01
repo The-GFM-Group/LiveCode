@@ -78,7 +78,10 @@ path updates keep the last filename visible. Mouse-wheel scrolling stays
 synchronized between Original and Modified, and Shift+wheel scrolls long lines
 horizontally without scrollbars. Both panes are shown at the same time and each gutter
 numbers lines from the real file: an edit on line 17 appears as line 17 in Original and
-Modified, and patch hunks use the offsets written in their `@@` headers. Token totals
+Modified, and patch hunks use the offsets written in their `@@` headers. Edits show the
+file region around the change, like Cline: the Original side stays visible from the
+first streamed characters while the Modified side types the new text into the file.
+Token totals
 are kept separately for each project,
 using the edited file paths, and are saved across viewer restarts. A request without
 a file path stays unassigned until a path arrives. Estimates are prefixed with `~`;

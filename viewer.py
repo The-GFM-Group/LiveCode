@@ -204,6 +204,56 @@ def source_line_starts(source, old_text, new_text):
     return None
 
 
+EDIT_CONTEXT = 3      # source lines shown around an edit
+MIN_ANCHOR = 3        # keep tiny partial snippets from mis-locating
+
+
+def build_region_rows(source, old_text, new_text, context=EDIT_CONTEXT,
+                      streaming=True):
+    """Align both panes on the real file region around an edit, live.
+
+    While a call streams, the file on disk still holds ``old_text``; once
+    the tool has run, it holds ``new_text`` instead.  The region therefore
+    anchors on whichever side is found in the file, and the other side is
+    drawn by replacing that span with its text - even a partial one.  Both
+    panes show the same file with true line numbers from the first
+    characters, whatever order the tool's arguments arrive in.  While
+    streaming, an edit that has no new side yet is only located; once the
+    call ends, an empty ``new_text`` is the finished deletion.
+    """
+    if not source or not (old_text or new_text):
+        return None
+    source = source.replace("\r\n", "\n").replace("\r", "\n")
+    old = (old_text or "").replace("\r\n", "\n").replace("\r", "\n")
+    new = (new_text or "").replace("\r\n", "\n").replace("\r", "\n")
+    old_position = source.find(old) if len(old) >= MIN_ANCHOR else -1
+    new_position = source.find(new) if len(new) >= MIN_ANCHOR else -1
+    if old_position >= 0:
+        anchor, position = old, old_position
+        replaced = new if (new_text or not streaming) else old
+        swapped = False
+    elif new_position >= 0:
+        anchor, position, replaced, swapped = new, new_position, old, True
+    else:
+        return None
+    first = source.count("\n", 0, position)   # 0-based line of the change
+    last = first + anchor.count("\n")
+    lines = source.splitlines(keepends=True)
+    lo = max(0, first - context)
+    hi = min(len(lines), last + 1 + context)
+    head = "".join(lines[:lo])
+    tail = "".join(lines[hi:])
+    start, end = len(head), len(source) - len(tail)
+    region = source[start:end]
+    cut = position + len(anchor)
+    if (replaced == "" and cut < len(source) and source[cut] == "\n"
+            and (position == 0 or source[position - 1] == "\n")):
+        cut += 1   # dropping whole lines takes their newline too
+    applied = source[start:position] + replaced + source[cut:end]
+    old_region, new_region = (applied, region) if swapped else (region, applied)
+    return build_rows(old_region, new_region, lo + 1, lo + 1)
+
+
 def diff_counts(rows):
     added = sum(
         row.new_number is not None and row.kind in {"insert", "replace"}
@@ -967,6 +1017,29 @@ class LiveCodeViewer:
         finally:
             self._syncing_scroll = False
 
+    def _follow_change(self, rows):
+        """Keep the changed lines in view rather than the end of the text.
+
+        The region view places the edit inside real file context, so the
+        bottom of the pane is ordinary trailing code; follow the last
+        changed row instead, which tracks typing without hiding context.
+        """
+        line = 1
+        for index, row in enumerate(rows):
+            if row.kind != "same":
+                line = index + 1
+        self._syncing_scroll = True
+        try:
+            for pane in (self.old_pane, self.new_pane):
+                pane.code.see(f"{line}.0")
+                pane.gutter.see(f"{line}.0")
+            first, _ = self.new_pane.code.yview()
+            for pane in (self.old_pane, self.new_pane):
+                pane.code.yview_moveto(first)
+                pane.gutter.yview_moveto(first)
+        finally:
+            self._syncing_scroll = False
+
     def _source_prefix(self):
         """Name the agent process once the screen holds more than one window."""
         host = getattr(self, "host", None)
@@ -1465,7 +1538,12 @@ class LiveCodeViewer:
             if state["tool"] == "edit":
                 old_start, new_start = self._source_starts(
                     state, old_text, new_text)
-            rows = build_rows(old_text, new_text, old_start, new_start)
+                rows = build_region_rows(
+                    state["source"], old_text, new_text,
+                    streaming=state.get("streaming", False),
+                ) or build_rows(old_text, new_text, old_start, new_start)
+            else:
+                rows = build_rows(old_text, new_text, old_start, new_start)
         language = language_for_path(path)
         self._syncing_scroll = True
         try:
@@ -1484,14 +1562,19 @@ class LiveCodeViewer:
             else:
                 empty_label.place(relx=0.5, rely=0.5, anchor="center")
                 empty_label.lift()
-        self._follow_end()
+        self._follow_change(rows)
 
     def _end(self, key):
         state = self.states.get(key)
         if state is not None:
             # The tool has run: the file on disk is now the current truth.
             state["streaming"] = False
-        if key != self.current or not self.prompt_active:
+        if key != self.current:
+            return
+        if state is not None and state["tool"] == "edit":
+            # Finalise the live region: a pending deletion now applies.
+            self._render_current()
+        if not self.prompt_active:
             return
         # A prompt can contain several tool calls. Keep the current diff and
         # session visible until the request's prompt_end event arrives.

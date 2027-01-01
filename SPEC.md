@@ -122,16 +122,24 @@ mistaken for the field.
   prefixed with `~`; exact usage replaces the estimate for that request without
   resetting totals from earlier requests or mixing projects.
 - Text grows as it arrives and follows the newest line. The diff is rebuilt from the
-  current partial old/new text when an update arrives.
-- For `edit`, removed text is on the old pane and new text is on the new pane. Patches
-  are rendered from their hunks for the same aligned view.
+  current partial old/new text when an update arrives. Scrolling follows the last
+  changed line rather than the bottom of the text.
+- For `edit`, both panes show the target file region around the change - the edited
+  lines plus three lines of file context - from the first streamed characters: the
+  Original stays put while the Modified pane types the new text into the file, Cline
+  style, whatever order the tool's arguments arrive in. A deletion lands when the
+  tool ends; while streaming, an edit without its new side is only located. Removed
+  text keeps its old pane, new text its new pane. Patches are rendered from their
+  hunks for the same aligned view.
 - Line numbers come from the file, not the snippet. For `edit` the viewer reads the
   target file once per tool call and locates `oldString` there; if the file already
   contains `newString` (late event, or the edit was applied first) it locates that
-  instead, so a change on line 17 is numbered 17 on both panes. A cached snapshot that
-  no longer matches is refreshed once after the tool ends. Patch hunks keep their
-  `@@ -old,+new @@` offsets, and each hunk continues numbering from its own position.
-  Snippets that cannot be located, and writes of whole files, start at line 1.
+  instead, so a change on line 17 is numbered 17 on both panes and its region is
+  anchored there. A cached snapshot that no longer matches is refreshed once after
+  the tool ends. Patch hunks keep their `@@ -old,+new @@` offsets, and each hunk
+  continues numbering from its own position. Snippets that cannot be located, or are
+  shorter than three characters, and writes of whole files, start at line 1 and
+  render as plain snippets.
 - A prompt/session lasts from `prompt_start` until the next `prompt_start`. Tool-call
   completion does not hide or clear the window; `prompt_end` only marks it complete.
   The completed diff remains visible until the next prompt begins.
