@@ -81,7 +81,9 @@ numbers lines from the real file: an edit on line 17 appears as line 17 in Origi
 Modified, and patch hunks use the offsets written in their `@@` headers. Edits show the
 file region around the change, like Cline: the Original side stays visible from the
 first streamed characters while the Modified side types the new text into the file.
-Token totals
+Nothing is drawn until the file's own path has fully arrived, so throwaway scripts in
+the system Temp folder are never shown and the gutters never display a guessed line
+number. Token totals
 are kept separately for each project,
 using the edited file paths, and are saved across viewer restarts. A request without
 a file path stays unassigned until a path arrives. Estimates are prefixed with `~`;
@@ -89,16 +91,18 @@ exact API usage replaces the estimate for that request.
 
 ## Multiple agents at once
 
-Each coding agent process that sends requests through the relay gets its own window
-with its own diff, header, and token line. The window for a process appears when that
-process sends its first prompt; a second or third agent appears cascaded up and left
-from the usual corner position, so all of them are visible at once. Windows for
-different processes never mix: an agent's edits only ever appear in its own window.
+Each project a coding agent edits gets its own window, with its own diff, header,
+and token line, and two agents working in the same project each get their own
+window too. The first window for an agent appears when that agent sends its first
+prompt, and it is named for the first project it edits; a second project, or a
+second agent, appears cascaded up and left from the usual corner position, so all
+of them stay visible. Windows never mix: an edit only appears in the window of its
+own project and agent, so one agent working in two projects shows two windows.
 
-Closing a window closes it for that process only. That agent's later prompts do not
-reopen a window; the other agents keep their windows and keep working. Closing the
-last window quits LiveCode. Restarting LiveCode starts fresh: every agent that sends a
-prompt then gets a window again.
+Closing a window closes it for that project. That project does not reopen a
+window; other projects and agents keep their windows and keep working. Closing
+the last window quits LiveCode. Restarting LiveCode starts fresh: every project
+that sends edits then gets a window again.
 
 Token totals are shared per project, not per window: two agents editing the same
 repository show the same combined total, and each window shows the total of the
@@ -109,7 +113,7 @@ project its own last edit belonged to.
 Process detection controls the viewer's lifetime; it does **not** make every AI
 agent automatically compatible with the diff stream. The relay currently understands
 OpenAI-style streamed tool calls for `write`, `edit`, and `apply_patch` passing through
-`127.0.0.1:8081`. Each agent process that sends such requests gets its own window
+`127.0.0.1:8081`. Each project an agent sends such requests for gets its own window
 (see "Multiple agents at once" above).
 
 To use another agent, configure it to send compatible events through that relay, or

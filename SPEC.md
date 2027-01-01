@@ -91,14 +91,16 @@ mistaken for the field.
 
 - Entry point: starts the relay server in a background thread and runs Tkinter on the
   main thread.  `LiveCodeApp` owns the queue poll and one `LiveCodeViewer` window per
-  agent process.  Development reload is opt-in with `LIVECODE_RELOAD=1`; normal
+  project each agent process edits.  Development reload is opt-in with `LIVECODE_RELOAD=1`; normal
   launches never restart the viewer automatically.
-- Each request's `source` event pins its window: the window LiveCode opened at startup
-  is handed to the first process that claims it, every further process gets a new
-  window cascaded up-left from the bottom-right corner (`CASCADE_STEP` per window),
-  and requests with no resolved process share one window.  A window closes only its
-  own process: later events for it are dropped, other windows keep working, and the
-  app quits when the last window closes.  Token records live on the app, so totals
+- The first window an agent process gets (the startup window, if it claims it) is
+  named for the first project that process edits; each further project of that
+  process opens a new window cascaded up-left from the bottom-right corner
+  (`CASCADE_STEP` per window), and requests whose project is not yet known follow
+  the process's first window.  A window closes only its own project - events for
+  a closed project are dropped and a fully-dismissed process gets no new window -
+  other windows keep working, and the app quits when the last window closes.
+  Token records live on the app, so totals
   stay per project across windows; a window shows the total of its own last project.
 - The window opens in the lower right without taking keyboard focus from the coding
   app. It uses normal Windows z-order rather than always-on-top, so clicking another
@@ -156,7 +158,7 @@ handling, including the `source` event and resolving the owning process of a rea
 loopback connection. Launcher tests use fake processes and do not start a viewer.
 Viewer tests check project/file headers, filename retention, project-separated token
 totals, and persistence without creating a window; multi-window tests drive a
-`LiveCodeApp` with fake windows to cover one window per process, the cascade slots,
+`LiveCodeApp` with fake windows to cover one window per project and process, the cascade slots,
 closed processes staying closed, and the app quitting with its last window.
 
 Run:
@@ -172,4 +174,6 @@ py -3.13 -m unittest -v
 - Keep `.livecode_config.json` and `.livecode_viewer.pid` out of Git.
 - Use the launcher rather than maintaining a second viewer restart loop.
 
-Files written to the system Temp folder are not shown.
+Files written to the system Temp folder are not shown, and nothing from any file is
+shown until that file's own path has fully arrived in the stream, so a half-streamed
+path can never show scratch content or fake line numbers.

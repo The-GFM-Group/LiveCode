@@ -119,6 +119,50 @@ class ViewerDisplayTests(unittest.TestCase):
         self.assertEqual(live.file_text.get(), "Airy/js/app.js")
         self.assertEqual(live.states["one:0"]["new"], "")
 
+    def test_temp_content_is_held_back_until_its_file_is_known(self):
+        # Some tools stream the code first and the path last; a throwaway
+        # Temp script must never reach the panes, even mid-stream.
+        live = bare_viewer()
+        live.current = "one:0"
+        live.states = {"one:0": {"tool": "write", "path": "", "old": "",
+                                 "new": "", "signature": None, "source": "",
+                                 "source_path": ""}}
+        live._set_file = lambda path: None
+        renders = []
+        live._render_current = lambda: renders.append(
+            dict(live.states["one:0"]))
+        scratch = os.path.join(tempfile.gettempdir(), "throwaway.md")
+        live._update("one:0", "", "", "print('scratch')")
+        live._update("one:0", scratch[:15], "", "print('scratch')")
+        self.assertEqual(renders, [])
+        live._update("one:0", scratch, "", "print('scratch')")
+        self.assertEqual(renders, [])
+        self.assertTrue(live.states["one:0"]["scratch"])
+        live._update("one:0", scratch, "", "print('more')")
+        self.assertEqual(live.states["one:0"]["new"], "")
+
+    def test_content_waits_for_its_path_before_the_panes_change(self):
+        real_scratch = viewer.is_scratch
+        viewer.is_scratch = lambda path: False
+        try:
+            live = bare_viewer()
+            live.current = "one:0"
+            live.states = {"one:0": {"tool": "edit", "path": "", "old": "",
+                                     "new": "", "signature": None,
+                                     "source": "", "source_path": "",
+                                     "streaming": True}}
+            live._set_file = lambda path: None
+            renders = []
+            live._render_current = lambda: renders.append(
+                live.states["one:0"]["path"])
+            live._update("one:0", "", "old text here", "new text")
+            self.assertEqual(renders, [])
+            live._update("one:0", r"C:\Users\me\Projects\Airy\app.js",
+                         "old text here", "new text")
+            self.assertEqual(renders, [r"C:\Users\me\Projects\Airy\app.js"])
+        finally:
+            viewer.is_scratch = real_scratch
+
     def test_relay_reads_either_name_for_the_file_argument(self):
         self.assertEqual(relay.extract_path('{"path": "C:/a/b.py"}'), "C:/a/b.py")
         self.assertEqual(relay.extract_path('{"filePath": "C:/a/c.py"}'), "C:/a/c.py")
@@ -514,6 +558,32 @@ class DiffRenderingTests(unittest.TestCase):
         # A two-character partial could match anywhere: keep the snippet.
         self.assertIsNone(viewer.build_region_rows("a\nbc\nd\n", "bc", "bd"))
 
+    def test_streaming_edits_show_nothing_until_the_region_is_located(self):
+        # A snippet that cannot be found in the file yet must not pretend
+        # to start at line 1: the panes stay empty until it can be placed.
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "source.py"
+            path.write_text("one\ntwo\nthree\n", encoding="utf-8")
+            real_scratch = viewer.is_scratch
+            viewer.is_scratch = lambda p: False
+            try:
+                live = self.render_state(bare_viewer(), "edit", path, "x",
+                                         "y", streaming=True)
+                self.assertEqual(live.old_pane.rows, [])
+                self.assertEqual(live.new_pane.rows, [])
+                state = live.states["one:0"]
+                state["old"] = "two"
+                state["new"] = "2"
+                live._render_current()
+                self.assertEqual(
+                    [(row.old_text, row.new_text, row.old_number,
+                      row.new_number, row.kind) for row in live.old_pane.rows],
+                    [("one", "one", 1, 1, "same"),
+                     ("two", "2", 2, 2, "replace"),
+                     ("three", "three", 3, 3, "same")])
+            finally:
+                viewer.is_scratch = real_scratch
+
     def test_both_panes_stream_the_same_file_region_at_once(self):
         # Cline style: the panes show the real file while the arguments
         # stream, so the Original is never typed after the Modified side.
@@ -659,6 +729,42 @@ class MultiWindowTests(unittest.TestCase):
         self.assertEqual(
             app.windows[1].events,
             [("update", "two:0", r"C:\project\main.js", "", "a = 1")])
+
+    def test_one_process_editing_two_projects_gets_a_window_each(self):
+        # A shared agent server (one process, several projects) still gets
+        # one window per project, not one merged feed.
+        app, windows = make_app(self)
+        app._event(("source", "one", 111, "opencode.exe"))
+        app._event(("prompt_start", "one"))
+        app._event(("update", "one:0", r"C:\Users\me\Projects\Alpha\app.js",
+                    "", "a = 1"))
+        self.assertEqual(len(windows), 1)
+        self.assertEqual(app.windows[0].project, r"C:\Users\me\Projects\Alpha")
+        app._event(("prompt_start", "two"))
+        app._event(("update", "two:0", r"C:\Users\me\Projects\Beta\app.js",
+                    "", "b = 2"))
+        self.assertEqual(len(windows), 2)
+        first, second = app.windows
+        self.assertEqual(first.project, r"C:\Users\me\Projects\Alpha")
+        self.assertEqual(second.project, r"C:\Users\me\Projects\Beta")
+        self.assertEqual([event[1] for event in first.events
+                          if event[0] == "update"], ["one:0"])
+        self.assertEqual([event[1] for event in second.events
+                          if event[0] == "update"], ["two:0"])
+
+    def test_a_closed_project_window_stays_closed_for_that_project(self):
+        app, windows = make_app(self)
+        app._event(("source", "one", 111, "opencode.exe"))
+        app._event(("update", "one:0", r"C:\project\main.js", "", "a = 1"))
+        app._event(("source", "two", 222, "codex.exe"))
+        app._event(("update", "two:0", r"C:\other\main.js", "", "b = 2"))
+        self.assertEqual(len(app.windows), 2)
+        app.windows[0].close()
+        app._event(("update", "one:0", r"C:\project\main.js", "", "a = 2"))
+        self.assertEqual(len(app.windows), 1)
+        self.assertEqual(app.windows[0].events,
+                         [("update", "two:0", r"C:\other\main.js", "",
+                           "b = 2")])
 
     def test_requests_without_a_process_share_one_window(self):
         app, windows = make_app(self)

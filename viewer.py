@@ -60,8 +60,9 @@ WINDOW_BUTTON_FONT = ("Segoe UI", 10)
 HOVER = "#2b2f3a"
 CLOSE_HOVER = "#c42b1c"
 
-# LiveCode opens one window per coding-agent process.  Extra windows step up and
-# left from the corner; requests whose process cannot be identified share one key.
+# LiveCode opens one window per project a coding agent edits; extra windows
+# step up and left from the corner.  Requests whose project is not yet known
+# share the first window of the process that sent them.
 CASCADE_STEP = 46
 UNKNOWN_SOURCE = "unknown"
 
@@ -369,6 +370,24 @@ def is_scratch(path):
     temp = os.path.normcase(os.path.realpath(tempfile.gettempdir()))
     full = os.path.normcase(os.path.realpath(normalize_path(path)))
     return bool(path) and full.startswith(temp + os.sep)
+
+
+def path_state(path):
+    """Classify a streaming path: "scratch", "known", or "pending".
+
+    Tool arguments arrive in pieces, so a path can be half-typed or still
+    missing while its content streams.  A prefix of the Temp folder stays
+    "pending": nothing from a file whose home is not yet certain gets drawn.
+    """
+    if not path:
+        return "pending"
+    if is_scratch(path):
+        return "scratch"
+    temp = os.path.normcase(os.path.realpath(tempfile.gettempdir()))
+    full = os.path.normcase(normalize_path(path))
+    if (temp + os.sep).startswith(full):
+        return "pending"
+    return "known"
 
 
 def project_root(path):
@@ -689,7 +708,7 @@ class DiffPane:
 
 
 class LiveCodeViewer:
-    """One diff window, following the edits of a single coding-agent process."""
+    """One diff window, following one project's edits by a single agent."""
 
     def __init__(self, root, server, token_store=None, host=None, source="",
                  cascade=0):
@@ -698,6 +717,7 @@ class LiveCodeViewer:
         self.queue = server.event_queue
         self.host = host
         self.source = source or ""
+        self.project = ""
         self.source_label = ""
         self.cascade = cascade
         # The startup window has no process yet; the first agent claims it.
@@ -1479,24 +1499,32 @@ class LiveCodeViewer:
         if key != self.current:
             return
         state = self.states.get(key)
-        if state is None:
+        if state is None or state.get("scratch"):
             return
-        # The path streams in pieces; judge it once the code starts arriving.
-        if not (old_text or new_text) or is_scratch(file_path or state["path"]):
-            return
-        if file_path:
-            path_changed = file_path != state["path"]
+        if file_path and file_path != state["path"]:
             state["path"] = file_path
-            if path_changed:
-                state["source"] = ""
-                state["source_path"] = ""
-            if path_changed and state["tool"] in {"write", "edit", "apply_patch"}:
-                self._set_file(file_path)
+            state["source"] = ""
+            state["source_path"] = ""
+        if not (old_text or new_text):
+            return
+        if state["tool"] == "apply_patch" and not state["path"]:
+            state["path"] = patch_path(new_text)
+        # The path decides everything: a throwaway Temp file is never shown,
+        # and no content renders until its file is known, so a snippet from a
+        # scratch file or an unknown one never fakes line numbers.
+        state_kind = path_state(state["path"])
+        if state_kind == "pending":
+            return
+        if state_kind == "scratch":
+            state["scratch"] = True
+            return
         state["old"] = self._merge_text(state["old"], old_text or "")
         state["new"] = self._merge_text(state["new"], new_text or "")
         signature = (state["path"], state["old"], state["new"], state["tool"])
         if signature != state.get("signature"):
             state["signature"] = signature
+            if state["tool"] in {"write", "edit", "apply_patch"}:
+                self._set_file(state["path"])
             self._render_current()
         self._set_status("STREAMING", ACCENT, ACCENT)
 
@@ -1524,7 +1552,7 @@ class LiveCodeViewer:
 
     def _render_current(self):
         state = self.states.get(self.current)
-        if state is None:
+        if state is None or state.get("scratch"):
             return
         path = state["path"]
         old_text = state["old"]
@@ -1541,7 +1569,13 @@ class LiveCodeViewer:
                 rows = build_region_rows(
                     state["source"], old_text, new_text,
                     streaming=state.get("streaming", False),
-                ) or build_rows(old_text, new_text, old_start, new_start)
+                )
+                if rows is None:
+                    # Until the change is located in the file, show nothing
+                    # rather than a snippet whose line numbers would lie.
+                    rows = ([] if state.get("streaming", False)
+                            else build_rows(old_text, new_text,
+                                            old_start, new_start))
             else:
                 rows = build_rows(old_text, new_text, old_start, new_start)
         language = language_for_path(path)
@@ -1571,7 +1605,8 @@ class LiveCodeViewer:
             state["streaming"] = False
         if key != self.current:
             return
-        if state is not None and state["tool"] == "edit":
+        if (state is not None and state["tool"] == "edit"
+                and not state.get("scratch")):
             # Finalise the live region: a pending deletion now applies.
             self._render_current()
         if not self.prompt_active:
@@ -1622,13 +1657,14 @@ class LiveCodeViewer:
 
 
 class LiveCodeApp:
-    """Route relay events to one diff window per coding-agent process.
+    """Route relay events to one diff window per project and agent process.
 
-    Several agents can edit at the same time.  Every chat request reaching the
-    relay carries the pid of the process that opened the connection, so each
-    process gets its own window instead of overwriting one shared diff.  The
-    window that opens with the app belongs to no process yet and is handed to
-    whichever agent arrives first.
+    Several agents and several projects can be active at the same time.  A
+    window belongs to the process that opened the relay connection and to the
+    project its first file path revealed, so one process serving several
+    projects (a shared agent server) still gets one window per project.  The
+    window that opens with the app belongs to nobody yet and is handed to
+    whichever agent arrives first, then named for the first project it edits.
     """
 
     def __init__(self, root, server, token_store=None, window_factory=None):
@@ -1651,17 +1687,19 @@ class LiveCodeApp:
                 or is_scratch(self.last_path)):
             self.last_path = self.last_project = self.last_file = ""
         self.windows = []
-        self.by_source = {}
-        self.sources = {}
+        self.lobbies = {}       # process -> its default window
+        self.by_project = {}    # (process, normalised project) -> window
+        self.source_projects = {}  # process -> projects it has worked in
+        self.sources = {}       # request -> process key
         self.labels = {}
-        self.dismissed = set()
+        self.dismissed = set()  # (process, project) pairs the user closed
         self.closed = False
         self.quitting = False
         self._factory = window_factory or self._make_viewer
         self._poll_job = None
         # Every app opens one window before any agent arrives; the first agent
         # claims it, so a single running agent needs only one window.
-        self._window("")
+        self._window("", "")
         if root is not None:
             root.withdraw()
             self._poll_job = root.after(50, self._poll)
@@ -1686,15 +1724,47 @@ class LiveCodeApp:
             return f"pid:{pid}"
         return UNKNOWN_SOURCE
 
-    def _window(self, source):
-        """Window for a process: its own, the spare one, or a new one."""
-        window = self.by_source.get(source)
-        if window is not None or source in self.dismissed:
-            return window
+    @staticmethod
+    def project_key(project):
+        return os.path.normcase(project or "")
+
+    def _window(self, source, project=""):
+        """Window for a process and project: its own, its lobby, or a new one.
+
+        The first window a process gets (its lobby) is renamed to the first
+        project it edits; further projects opened by that same process get a
+        window of their own.
+        """
+        if project:
+            key = (source, self.project_key(project))
+            self.source_projects.setdefault(source, set()).add(key[1])
+            window = self.by_project.get(key)
+            if window is not None:
+                return window
+            if key in self.dismissed:
+                return None
+            lobby = self.lobbies.get(source)
+            if (lobby is not None and not lobby.closed
+                    and not getattr(lobby, "project", "")):
+                lobby.project = project
+                self.by_project[key] = lobby
+                self._refresh_headers()
+                return lobby
+        else:
+            window = self.lobbies.get(source)
+            if window is not None:
+                return window
+            if (source, "") in self.dismissed:
+                return None
+            known = self.source_projects.get(source)
+            if known and all((source, key) in self.dismissed
+                             for key in known):
+                # The user closed every window this process has worked in.
+                return None
         for free in self.windows:
             if not free.claimed and not free.closed:
-                return self._claim(free, source)
-        return self._add(source)
+                return self._claim(free, source, project)
+        return self._add(source, project)
 
     def _next_cascade(self):
         """Lowest free slot in the corner cascade, so windows never overlap."""
@@ -1704,22 +1774,29 @@ class LiveCodeApp:
             step += 1
         return step
 
-    def _claim(self, window, source):
+    def _claim(self, window, source, project=""):
         window.source = source
+        window.project = project
         window.source_label = self.labels.get(source, "")
         window.claimed = True
-        self.by_source[source] = window
+        if project:
+            self.by_project[(source, self.project_key(project))] = window
+        else:
+            self.lobbies[source] = window
         self._refresh_headers()
         return window
 
-    def _add(self, source):
+    def _add(self, source, project=""):
         window = self._factory(source, self._next_cascade())
         window.source = source
+        window.project = project
         window.source_label = self.labels.get(source, "")
         window.claimed = bool(source)
         self.windows.append(window)
-        if source:
-            self.by_source[source] = window
+        if project:
+            self.by_project[(source, self.project_key(project))] = window
+        elif source:
+            self.lobbies[source] = window
         self._refresh_headers()
         return window
 
@@ -1736,15 +1813,19 @@ class LiveCodeApp:
                 window._update_token_label()
 
     def window_closed(self, window):
-        """Close one process's window; the app quits when none are left."""
+        """Close one project window; the app quits when none are left."""
         if self.quitting:
             return
-        self.dismissed.add(window.source)
+        self.dismissed.add((window.source,
+                            self.project_key(getattr(window, "project", ""))))
         if window in self.windows:
             self.windows.remove(window)
-        for source, other in list(self.by_source.items()):
+        for key, other in list(self.by_project.items()):
             if other is window:
-                del self.by_source[source]
+                del self.by_project[key]
+        for source, other in list(self.lobbies.items()):
+            if other is window:
+                del self.lobbies[source]
         self.save(window.last_project, window.last_file, window.last_path)
         if not self.windows:
             self.close()
@@ -1760,7 +1841,8 @@ class LiveCodeApp:
         for window in list(self.windows):
             window.close()
         self.windows.clear()
-        self.by_source.clear()
+        self.by_project.clear()
+        self.lobbies.clear()
         self.save(self.last_project, self.last_file, self.last_path)
         if self.root is not None:
             try:
@@ -1784,12 +1866,31 @@ class LiveCodeApp:
         self.sources[request_id] = source
         if process:
             self.labels[source] = process
-        window = self._window(source)
+        window = self._window(source, self.request_projects.get(request_id,
+                                                                ""))
         if window is not None and process and window.source_label != process:
             # A window opened before its process name was known learns it here.
             window.source_label = process
             window._update_header()
         return window
+
+    def _note_project(self, request_id, file_path):
+        """Learn a request's project from the first real path it streams.
+
+        Routing happens before the window sees the update, so the window a
+        request belongs to is chosen by its project, not just its process.
+        """
+        if not file_path or is_scratch(file_path):
+            return
+        if self.request_projects.get(request_id):
+            return
+        root = project_root(file_path)
+        if not root:
+            return
+        self.request_projects[request_id] = root
+        record = self.requests.get(request_id)
+        if record is not None and not record.get("project"):
+            record["project"] = root
 
     def _event(self, event):
         if not event or self.closed:
@@ -1802,7 +1903,10 @@ class LiveCodeApp:
         if request_id is None:
             return
         source = self.sources.get(request_id, UNKNOWN_SOURCE)
-        window = self._window(source)
+        if event[0] == "update":
+            self._note_project(request_id, event[2])
+        window = self._window(source, self.request_projects.get(request_id,
+                                                                ""))
         if window is None or window.closed:
             return
         window._event(event)
